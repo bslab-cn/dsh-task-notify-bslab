@@ -1,0 +1,16 @@
+# 依赖与构建缓存
+node_modules/
+.npm/
+.pnpm-store/
+
+# 编译产物与运行日志
+native/bin/
+*.log
+*.bak
+
+# 系统与敏感文件
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
