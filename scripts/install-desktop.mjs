@@ -33,6 +33,7 @@ export function parseInstallArgs(argv = process.argv.slice(2)) {
     process.env.DSH_PROFILE_DIR || path.join(os.homedir(), ".dsh", "profiles", "desktop");
   let jsonOutput = false;
   let skipBuild = false;
+  let resetConfig = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -44,22 +45,32 @@ export function parseInstallArgs(argv = process.argv.slice(2)) {
       jsonOutput = true;
     } else if (arg === "--skip-build") {
       skipBuild = true;
+    } else if (arg === "--reset-config") {
+      resetConfig = true;
     } else if (arg === "--profile" && i + 1 < argv.length) {
       profileDir = path.resolve(argv[i + 1]);
       i += 1;
     }
   }
 
-  return { mode, profileDir, jsonOutput, skipBuild };
+  return { mode, profileDir, jsonOutput, skipBuild, resetConfig };
 }
 
-function backupFileOnce(filePath) {
+let backupSeq = 0;
+
+function createUniqueBackup(filePath) {
   if (!existsSync(filePath)) return null;
-  const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-  const backupPath = `${filePath}.bak-before-focus-summon-${stamp}`;
-  if (!existsSync(backupPath)) {
-    copyFileSync(filePath, backupPath);
+  const now = new Date();
+  const ymd = now.toISOString().slice(0, 10).replace(/-/g, "");
+  const hms = now.toISOString().slice(11, 19).replace(/:/g, "");
+  // 首份按当日兼容名保留，同日二次修改每次建立独立唯一时间戳备份，绝不覆盖用户手动修改
+  const firstCandidate = `${filePath}.bak-before-focus-summon-${ymd}`;
+  let backupPath = firstCandidate;
+  if (existsSync(backupPath)) {
+    backupSeq += 1;
+    backupPath = `${filePath}.bak-before-focus-summon-${ymd}-${hms}-${now.getMilliseconds()}-${backupSeq}`;
   }
+  copyFileSync(filePath, backupPath);
   return backupPath;
 }
 
@@ -117,13 +128,16 @@ function buildMarkedPatchBlock() {
   return `${BEGIN_MARKER}\n${body}\n${END_MARKER}`;
 }
 
-export function upsertMarkedBlock(existingText, blockText) {
+export function upsertMarkedBlock(existingText, blockText, { preserveExisting = false } = {}) {
   const source = String(existingText || "");
   const pattern = new RegExp(
     `${escapeRegExp(BEGIN_MARKER)}[\\s\\S]*?${escapeRegExp(END_MARKER)}`,
     "m",
   );
   if (pattern.test(source)) {
+    if (preserveExisting) {
+      return source;
+    }
     const replaced = source.replace(pattern, blockText);
     return replaced.endsWith("\n") ? replaced : `${replaced}\n`;
   }
@@ -136,12 +150,24 @@ export function upsertMarkedBlock(existingText, blockText) {
 
 export function removeMarkedBlock(existingText) {
   const source = String(existingText || "");
+  if (!source.includes(BEGIN_MARKER) || !source.includes(END_MARKER)) {
+    // 锚点不存在时保持原文字节 100% 不变（绝不破坏其他插件的 YAML 多行文本空行）
+    return source;
+  }
+  // 精确切除锚点块及紧邻的一组分隔换行，不触碰锚点之外的任何空行与缩进
   const pattern = new RegExp(
-    `\\n?${escapeRegExp(BEGIN_MARKER)}[\\s\\S]*?${escapeRegExp(END_MARKER)}\\n?`,
-    "gm",
+    `(?:\\r?\\n){0,2}${escapeRegExp(BEGIN_MARKER)}[\\s\\S]*?${escapeRegExp(END_MARKER)}(?:\\r?\\n)?`,
+    "m",
   );
-  const cleaned = source.replace(pattern, "\n").replace(/\n{3,}/g, "\n\n").trim();
-  return cleaned ? `${cleaned}\n` : "";
+  const cleaned = source.replace(pattern, (match, offset) => {
+    const before = source.slice(0, offset);
+    const after = source.slice(offset + match.length);
+    if (before.length > 0 && after.length > 0) {
+      return "\n";
+    }
+    return "";
+  });
+  return cleaned;
 }
 
 function addBundleName(arr) {
@@ -157,92 +183,152 @@ function removeBundleName(arr) {
   return arr.filter((item) => item !== PLUGIN_NAME);
 }
 
-export function installToProfile({ profileDir, pluginRoot = PLUGIN_ROOT }) {
-  mkdirSync(profileDir, { recursive: true });
+function resolveSymlinkTarget(symlinkPath) {
+  if (!isSymlink(symlinkPath)) return null;
+  try {
+    return path.resolve(path.dirname(symlinkPath), readlinkSync(symlinkPath));
+  } catch {
+    return null;
+  }
+}
+
+export function installToProfile({ profileDir, pluginRoot = PLUGIN_ROOT, resetConfig = false }) {
+  const resolvedRoot = path.resolve(pluginRoot);
   const pkgPath = path.join(profileDir, "package.json");
   const patchPath = path.join(profileDir, "cordis.patch.yml");
   const nodeModulesDir = path.join(profileDir, "node_modules");
   const symlinkPath = path.join(nodeModulesDir, PLUGIN_NAME);
 
-  // 1. 备份并更新 profile package.json
-  backupFileOnce(pkgPath);
+  // 0. 前置冲突与合法性校验：全部通过后才执行任何硬盘写入，失败零副作用
+  if ((existsSync(symlinkPath) || isSymlink(symlinkPath)) && !isSymlink(symlinkPath)) {
+    throw new Error(`目标位置已存在非软链接目录或文件：${symlinkPath}，请先手动处理`);
+  }
   const pkg = readJsonSafe(pkgPath, {
     name: "dsh-profile",
     private: true,
     dependencies: {},
   });
-  if (!pkg.dependencies || typeof pkg.dependencies !== "object") {
-    pkg.dependencies = {};
-  }
-  pkg.dependencies[PLUGIN_NAME] = `link:${pluginRoot}`;
 
-  if (pkg.dsh && typeof pkg.dsh === "object" && pkg.dsh.profile && typeof pkg.dsh.profile === "object") {
-    pkg.dsh.profile.bundles = addBundleName(pkg.dsh.profile.bundles);
-  } else if (pkg.dsh && Array.isArray(pkg.dsh.bundles)) {
-    pkg.dsh.bundles = addBundleName(pkg.dsh.bundles);
-  } else if (Array.isArray(pkg.bundles)) {
-    pkg.bundles = addBundleName(pkg.bundles);
-  } else {
-    pkg.dsh = pkg.dsh && typeof pkg.dsh === "object" ? pkg.dsh : {};
-    pkg.dsh.profile = { bundles: addBundleName([]) };
-  }
-  writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
-
-  // 2. 建立 node_modules/dsh-focus-summon 软链接
+  mkdirSync(profileDir, { recursive: true });
   mkdirSync(nodeModulesDir, { recursive: true });
-  if (existsSync(symlinkPath) || isSymlink(symlinkPath)) {
+
+  const pkgBackup = createUniqueBackup(pkgPath);
+  const patchBackup = createUniqueBackup(patchPath);
+  const prevSymlinkTarget = resolveSymlinkTarget(symlinkPath);
+  let pkgWritten = false;
+  let patchWritten = false;
+  let symlinkWritten = false;
+
+  try {
+    // 1. 更新 profile package.json
+    if (!pkg.dependencies || typeof pkg.dependencies !== "object") {
+      pkg.dependencies = {};
+    }
+    pkg.dependencies[PLUGIN_NAME] = `link:${resolvedRoot}`;
+
+    if (pkg.dsh && typeof pkg.dsh === "object" && pkg.dsh.profile && typeof pkg.dsh.profile === "object") {
+      pkg.dsh.profile.bundles = addBundleName(pkg.dsh.profile.bundles);
+    } else if (pkg.dsh && Array.isArray(pkg.dsh.bundles)) {
+      pkg.dsh.bundles = addBundleName(pkg.dsh.bundles);
+    } else if (Array.isArray(pkg.bundles)) {
+      pkg.bundles = addBundleName(pkg.bundles);
+    } else {
+      pkg.dsh = pkg.dsh && typeof pkg.dsh === "object" ? pkg.dsh : {};
+      pkg.dsh.profile = { bundles: addBundleName([]) };
+    }
+    writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+    pkgWritten = true;
+
+    // 2. 建立 node_modules/dsh-focus-summon 软链接
     if (isSymlink(symlinkPath)) {
       unlinkSync(symlinkPath);
-    } else {
-      throw new Error(`目标位置已存在非软链接目录或文件：${symlinkPath}，请先手动处理`);
     }
+    symlinkSync(resolvedRoot, symlinkPath, "dir");
+    symlinkWritten = true;
+
+    // 3. 幂等写入 cordis.patch.yml 锚点配置覆盖区块（已存在锚点块时默认保留用户手动配置，除非显式 resetConfig）
+    const existingPatch = existsSync(patchPath) ? readFileSync(patchPath, "utf8") : "";
+    const updatedPatch = upsertMarkedBlock(existingPatch, buildMarkedPatchBlock(), {
+      preserveExisting: !resetConfig,
+    });
+    if (updatedPatch !== existingPatch) {
+      writeFileSync(patchPath, updatedPatch, "utf8");
+      patchWritten = true;
+    }
+  } catch (err) {
+    // 事务回滚：恢复本次失败前的原始文件
+    try {
+      if (pkgWritten && pkgBackup && existsSync(pkgBackup)) copyFileSync(pkgBackup, pkgPath);
+      if (patchWritten && patchBackup && existsSync(patchBackup)) copyFileSync(patchBackup, patchPath);
+      if (symlinkWritten && isSymlink(symlinkPath)) {
+        unlinkSync(symlinkPath);
+        if (prevSymlinkTarget) symlinkSync(prevSymlinkTarget, symlinkPath, "dir");
+      }
+    } catch {
+      // 忽略回滚次生错误，向上抛出原异常
+    }
+    throw err;
   }
-  symlinkSync(pluginRoot, symlinkPath, "dir");
 
-  // 3. 备份并幂等写入 cordis.patch.yml 锚点配置覆盖区块（避免与 bundle 的 - insert 重复插入）
-  backupFileOnce(patchPath);
-  const existingPatch = existsSync(patchPath) ? readFileSync(patchPath, "utf8") : "";
-  const updatedPatch = upsertMarkedBlock(existingPatch, buildMarkedPatchBlock());
-  writeFileSync(patchPath, updatedPatch, "utf8");
-
-  return getProfileStatus({ profileDir, pluginRoot });
+  return getProfileStatus({ profileDir, pluginRoot: resolvedRoot });
 }
 
 export function uninstallFromProfile({ profileDir, pluginRoot = PLUGIN_ROOT }) {
+  const resolvedRoot = path.resolve(pluginRoot);
   const pkgPath = path.join(profileDir, "package.json");
   const patchPath = path.join(profileDir, "cordis.patch.yml");
   const symlinkPath = path.join(profileDir, "node_modules", PLUGIN_NAME);
 
+  const linkTarget = resolveSymlinkTarget(symlinkPath);
+  const linkBelongsToUs = linkTarget === resolvedRoot;
+  const linkBelongsToOther = linkTarget !== null && linkTarget !== resolvedRoot;
+
+  let pkgBelongsToUs = false;
+  let pkgObj = null;
   if (existsSync(pkgPath)) {
-    backupFileOnce(pkgPath);
-    const pkg = readJsonSafe(pkgPath, {});
-    if (pkg.dependencies && typeof pkg.dependencies === "object") {
-      delete pkg.dependencies[PLUGIN_NAME];
+    pkgObj = readJsonSafe(pkgPath, {});
+    const depVal = pkgObj?.dependencies?.[PLUGIN_NAME];
+    const depPointsToUs =
+      depVal === `link:${resolvedRoot}` || depVal === `file:${resolvedRoot}`;
+    const depPointsToOther = typeof depVal === "string" && !depPointsToUs;
+    if (linkBelongsToOther || depPointsToOther) {
+      // 严禁误删指向其他目录/实例的软链接或依赖登记
+      return getProfileStatus({ profileDir, pluginRoot: resolvedRoot });
     }
-    if (pkg.dsh?.profile && Array.isArray(pkg.dsh.profile.bundles)) {
-      pkg.dsh.profile.bundles = removeBundleName(pkg.dsh.profile.bundles);
-    }
-    if (pkg.dsh && Array.isArray(pkg.dsh.bundles)) {
-      pkg.dsh.bundles = removeBundleName(pkg.dsh.bundles);
-    }
-    if (Array.isArray(pkg.bundles)) {
-      pkg.bundles = removeBundleName(pkg.bundles);
-    }
-    writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, "utf8");
+    pkgBelongsToUs = depPointsToUs || (!depVal && linkBelongsToUs);
   }
 
-  if (isSymlink(symlinkPath)) {
+  if (pkgObj && pkgBelongsToUs) {
+    createUniqueBackup(pkgPath);
+    if (pkgObj.dependencies && typeof pkgObj.dependencies === "object") {
+      delete pkgObj.dependencies[PLUGIN_NAME];
+    }
+    if (pkgObj.dsh?.profile && Array.isArray(pkgObj.dsh.profile.bundles)) {
+      pkgObj.dsh.profile.bundles = removeBundleName(pkgObj.dsh.profile.bundles);
+    }
+    if (pkgObj.dsh && Array.isArray(pkgObj.dsh.bundles)) {
+      pkgObj.dsh.bundles = removeBundleName(pkgObj.dsh.bundles);
+    }
+    if (Array.isArray(pkgObj.bundles)) {
+      pkgObj.bundles = removeBundleName(pkgObj.bundles);
+    }
+    writeFileSync(pkgPath, `${JSON.stringify(pkgObj, null, 2)}\n`, "utf8");
+  }
+
+  if (linkBelongsToUs) {
     unlinkSync(symlinkPath);
   }
 
   if (existsSync(patchPath)) {
-    backupFileOnce(patchPath);
     const existingPatch = readFileSync(patchPath, "utf8");
-    const updatedPatch = removeMarkedBlock(existingPatch);
-    writeFileSync(patchPath, updatedPatch, "utf8");
+    if (existingPatch.includes(BEGIN_MARKER) && existingPatch.includes(END_MARKER)) {
+      createUniqueBackup(patchPath);
+      const updatedPatch = removeMarkedBlock(existingPatch);
+      writeFileSync(patchPath, updatedPatch, "utf8");
+    }
   }
 
-  return getProfileStatus({ profileDir, pluginRoot });
+  return getProfileStatus({ profileDir, pluginRoot: resolvedRoot });
 }
 
 function isSymlink(targetPath) {
@@ -345,7 +431,7 @@ function main() {
     return;
   }
 
-  status = installToProfile({ profileDir: opts.profileDir });
+  status = installToProfile({ profileDir: opts.profileDir, resetConfig: opts.resetConfig });
   if (opts.jsonOutput) {
     console.log(JSON.stringify(status, null, 2));
   } else {

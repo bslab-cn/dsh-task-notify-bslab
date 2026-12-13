@@ -74,14 +74,16 @@ enum FocusSummonBridgeCLI {
             // 合并探针：一次子进程同时返回键鼠空闲、防社死场景与物理窗口态快照
             let idle = queryIdleMetrics()
             let dshPid = lightweightDSHPid(preferredPid: opts.targetPid)
+            let windowSnap = queryWindowSnapshot(dshPid: dshPid)
             emitJSON([
                 "ok": true,
                 "idleMs": idle.idleMs,
                 "keyboardIdleMs": idle.keyboardIdleMs,
                 "mouseIdleMs": idle.mouseIdleMs,
                 "anyIdleMs": idle.anyIdleMs,
+                "accessibilityTrusted": windowSnap["accessibilityTrusted"] as? Bool ?? AXIsProcessTrusted(),
                 "scene": querySceneSnapshot(dshPid: dshPid),
-                "window": queryWindowSnapshot(dshPid: dshPid)
+                "window": windowSnap
             ])
             return 0
 
@@ -296,11 +298,26 @@ enum FocusSummonBridgeCLI {
                 into: primaryVisible
             )
 
-            writeAXRect(win, rect: targetRect)
-            raiseAndActivate(window: win, app: dshApp)
+            let writeOk = writeAXRect(win, rect: targetRect)
+            let verifiedFrame = readAXRect(win)
+            let onPrimaryAfter = verifiedFrame.flatMap { screenContaining(rect: $0, primaryHeight: primaryHeight) }
+                .map { screenDisplayID($0) == primaryId } ?? false
+            if !writeOk && !onPrimaryAfter {
+                emitJSON([
+                    "ok": false,
+                    "error": "ax_write_failed",
+                    "mode": "dual",
+                    "accessibilityTrusted": AXIsProcessTrusted(),
+                    "preservedState": true,
+                    "message": "移动窗口至主屏失败，保留原状态未改动"
+                ])
+                return 1
+            }
+            let activated = raiseAndActivate(window: win, app: dshApp)
 
             if opts.warpCursor {
-                CGWarpMouseCursorPosition(CGPoint(x: targetRect.midX, y: targetRect.midY))
+                let warpTarget = verifiedFrame ?? targetRect
+                CGWarpMouseCursorPosition(CGPoint(x: warpTarget.midX, y: warpTarget.midY))
             }
 
             state.summonedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -312,7 +329,9 @@ enum FocusSummonBridgeCLI {
                 "accessibilityTrusted": true,
                 "alreadyOnPrimary": alreadyOnPrimary,
                 "preservedLayout": false,
-                "targetFrame": rectToDict(targetRect)
+                "activated": activated,
+                "verifiedOnPrimary": onPrimaryAfter,
+                "targetFrame": rectToDict(verifiedFrame ?? targetRect)
             ]
             if let savedFrame = state.savedSidecarFrame {
                 payload["savedSidecarFrame"] = rectToDict(savedFrame.cgRect)
@@ -324,7 +343,21 @@ enum FocusSummonBridgeCLI {
             return 0
         } else {
             // 单屏兼容模式：取消最小化与隐藏并置顶激活
-            raiseAndActivate(window: win, app: dshApp)
+            if dshApp.isHidden {
+                dshApp.unhide()
+            }
+            let activated = raiseAndActivate(window: win, app: dshApp)
+            if !activated && dshApp.isHidden {
+                emitJSON([
+                    "ok": false,
+                    "error": "activate_failed",
+                    "mode": "single",
+                    "accessibilityTrusted": AXIsProcessTrusted(),
+                    "preservedState": true,
+                    "message": "单屏置顶激活 DSH 窗口失败，保留原状态"
+                ])
+                return 1
+            }
             let cur = readAXRect(win)
             if opts.warpCursor, let c = cur {
                 CGWarpMouseCursorPosition(CGPoint(x: c.midX, y: c.midY))
@@ -335,7 +368,8 @@ enum FocusSummonBridgeCLI {
             var payload: [String: Any] = [
                 "ok": true,
                 "mode": "single",
-                "accessibilityTrusted": true
+                "accessibilityTrusted": true,
+                "activated": activated
             ]
             if let cur = cur {
                 payload["targetFrame"] = rectToDict(cur)
@@ -365,25 +399,78 @@ enum FocusSummonBridgeCLI {
         }
 
         if isDual {
-            if trusted, let app = dshApp, let win = primaryAXWindow(of: app.processIdentifier) {
-                unminimizeIfNeeded(win)
-                let primaryHeight = coordinateOriginHeight()
-                if let sidecarScreen = selectTargetSidecarScreen(savedDisplayId: state.savedDisplayId) {
-                    let bounds = visibleQuartzRect(of: sidecarScreen, primaryHeight: primaryHeight)
-                    // 原副屏已被拔掉（编号不再存在）时，旧坐标不可信，改用当前副屏可见区域
-                    let savedDisplayStillPresent = state.savedDisplayId.map { savedId in
-                        NSScreen.screens.contains { screenDisplayID($0) == savedId }
-                    } ?? true
-                    let desired = savedDisplayStillPresent ? (state.savedSidecarFrame?.cgRect ?? bounds) : bounds
-                    let clamped = clampRect(desired, into: bounds)
-                    writeAXRect(win, rect: clamped)
-                    restoredFrame = clamped
-                }
+            guard trusted else {
+                emitJSON([
+                    "ok": false,
+                    "error": "accessibility_not_trusted",
+                    "mode": "dual",
+                    "accessibilityTrusted": false,
+                    "preservedState": true,
+                    "message": "未授予 macOS 辅助功能权限，已保留副屏与前序焦点恢复记录"
+                ])
+                return 1
             }
+            guard let app = dshApp, let win = primaryAXWindow(of: app.processIdentifier) else {
+                emitJSON([
+                    "ok": false,
+                    "error": dshApp == nil ? "dsh_not_running" : "dsh_window_not_found",
+                    "mode": "dual",
+                    "accessibilityTrusted": true,
+                    "preservedState": true,
+                    "message": "未找到可退回的 DSH 主窗口，已保留恢复记录"
+                ])
+                return 1
+            }
+            unminimizeIfNeeded(win)
+            let primaryHeight = coordinateOriginHeight()
+            guard let sidecarScreen = selectTargetSidecarScreen(savedDisplayId: state.savedDisplayId) else {
+                emitJSON([
+                    "ok": false,
+                    "error": "sidecar_screen_not_found",
+                    "mode": "dual",
+                    "accessibilityTrusted": true,
+                    "preservedState": true,
+                    "message": "未找到副屏显示器，已保留恢复记录"
+                ])
+                return 1
+            }
+            let bounds = visibleQuartzRect(of: sidecarScreen, primaryHeight: primaryHeight)
+            let savedDisplayStillPresent = state.savedDisplayId.map { savedId in
+                NSScreen.screens.contains { screenDisplayID($0) == savedId }
+            } ?? true
+            let desired = savedDisplayStillPresent ? (state.savedSidecarFrame?.cgRect ?? bounds) : bounds
+            let clamped = clampRect(desired, into: bounds)
+            let movedOk = writeAXRect(win, rect: clamped)
+            let verifiedFrame = readAXRect(win)
+            let onSidecarAfter = verifiedFrame.flatMap { screenContaining(rect: $0, primaryHeight: primaryHeight) }
+                .map { screenDisplayID($0) == screenDisplayID(sidecarScreen) } ?? false
+            if !movedOk && !onSidecarAfter {
+                emitJSON([
+                    "ok": false,
+                    "error": "ax_write_failed",
+                    "mode": "dual",
+                    "accessibilityTrusted": AXIsProcessTrusted(),
+                    "preservedState": true,
+                    "message": "退回副屏窗口写入失败，已保留副屏坐标与前序焦点记录"
+                ])
+                return 1
+            }
+            restoredFrame = verifiedFrame ?? clamped
         } else {
             // 单屏退回：温和隐藏 DSH 窗口，把主屏还给前序工作应用
             actionMode = "single"
-            if let app = dshApp, !app.isHidden {
+            guard let app = dshApp else {
+                emitJSON([
+                    "ok": false,
+                    "error": "dsh_not_running",
+                    "mode": "single",
+                    "accessibilityTrusted": trusted,
+                    "preservedState": true,
+                    "message": "未检测到运行中的 DSH 主进程，已保留恢复记录"
+                ])
+                return 1
+            }
+            if !app.isHidden {
                 app.hide()
             }
         }
@@ -1012,10 +1099,12 @@ enum FocusSummonBridgeCLI {
         }
     }
 
-    static func raiseAndActivate(window: AXUIElement, app: NSRunningApplication) {
-        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
-        app.activate()
+    @discardableResult
+    static func raiseAndActivate(window: AXUIElement, app: NSRunningApplication) -> Bool {
+        let raised = AXUIElementPerformAction(window, kAXRaiseAction as CFString) == .success
+        let mained = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue) == .success
+        let activated = app.activate()
+        return activated || raised || mained
     }
 
     static func readAXRect(_ window: AXUIElement) -> CGRect? {
@@ -1038,22 +1127,29 @@ enum FocusSummonBridgeCLI {
         return CGRect(origin: pt, size: sz)
     }
 
-    static func writeAXRect(_ window: AXUIElement, rect: CGRect) {
+    @discardableResult
+    static func writeAXRect(_ window: AXUIElement, rect: CGRect) -> Bool {
         var pt = rect.origin
         var sz = rect.size
-        // 跨不同缩放屏幕双写两次，防止 macOS 窗口管理器吸附偏移
+        var posOk = false
+        // 跨不同缩放屏幕双写两次，防止 macOS 窗口管理器吸附偏移，并核查 AX 位置写入返回值
         if let p = AXValueCreate(.cgPoint, &pt) {
-            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, p)
+            if AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, p) == .success {
+                posOk = true
+            }
         }
         if let s = AXValueCreate(.cgSize, &sz) {
-            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, s)
+            _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, s)
         }
         if let p = AXValueCreate(.cgPoint, &pt) {
-            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, p)
+            if AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, p) == .success {
+                posOk = true
+            }
         }
         if let s = AXValueCreate(.cgSize, &sz) {
-            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, s)
+            _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, s)
         }
+        return posOk
     }
 
     // MARK: - JSON 输出辅助

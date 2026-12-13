@@ -114,7 +114,26 @@ window.__ModuleLoader__.load({
       return typeof value === "number" && Number.isInteger(value) && value > 0;
     }
 
-    function shouldApplyVersion(currentVersion, incomingVersion) {
+    function shouldApplyVersion(
+      currentVersion,
+      incomingVersion,
+      currentInstanceId = null,
+      incomingInstanceId = null,
+      retiredInstanceIds = null,
+    ) {
+      if (
+        typeof incomingInstanceId === "string" &&
+        incomingInstanceId.trim() &&
+        typeof currentInstanceId === "string" &&
+        currentInstanceId.trim() &&
+        incomingInstanceId !== currentInstanceId
+      ) {
+        // 拒绝来自已退役旧 Host 实例的迟到响应；接受新重启 Host 实例重建版本基线
+        if (retiredInstanceIds && typeof retiredInstanceIds.has === "function") {
+          if (retiredInstanceIds.has(incomingInstanceId)) return false;
+        }
+        return true;
+      }
       if (isPositiveInteger(currentVersion) && isPositiveInteger(incomingVersion)) {
         return incomingVersion >= currentVersion;
       }
@@ -140,6 +159,8 @@ window.__ModuleLoader__.load({
           return "会议/录屏";
         case "quiet_hours":
           return "免打扰时段";
+        case "probe_failed":
+          return "探针暂不可用";
         default:
           return "场景不宜打扰";
       }
@@ -930,6 +951,8 @@ window.__ModuleLoader__.load({
       };
       let prevActiveId = null;
       let lastVersion = null;
+      let lastInstanceId = null;
+      const retiredInstanceIds = new Set();
       let pollTimer = null;
       let reconnectTimer = null;
       let reconnectAttempt = 0;
@@ -1130,12 +1153,34 @@ window.__ModuleLoader__.load({
       }
 
       function applyPayload(data) {
-        if (!data || typeof data !== "object") return false;
+        if (disposed || !data || typeof data !== "object") return false;
         const incomingVersion = data.version;
-        if (!shouldApplyVersion(lastVersion, incomingVersion)) {
+        const incomingInstanceId =
+          typeof data.instanceId === "string" && data.instanceId.trim()
+            ? data.instanceId.trim()
+            : null;
+        if (
+          !shouldApplyVersion(
+            lastVersion,
+            incomingVersion,
+            lastInstanceId,
+            incomingInstanceId,
+            retiredInstanceIds,
+          )
+        ) {
           return false;
         }
-        if (isPositiveInteger(incomingVersion)) {
+        if (incomingInstanceId && incomingInstanceId !== lastInstanceId) {
+          if (lastInstanceId) {
+            retiredInstanceIds.add(lastInstanceId);
+            if (retiredInstanceIds.size > 20) {
+              const oldest = retiredInstanceIds.values().next().value;
+              if (oldest !== undefined) retiredInstanceIds.delete(oldest);
+            }
+          }
+          lastInstanceId = incomingInstanceId;
+          lastVersion = isPositiveInteger(incomingVersion) ? incomingVersion : null;
+        } else if (isPositiveInteger(incomingVersion)) {
           lastVersion = incomingVersion;
         }
 
@@ -1328,28 +1373,32 @@ window.__ModuleLoader__.load({
       }
 
       async function postPin(payload) {
+        if (disposed) return null;
         try {
           const data = await requestJson("/plugins/focus-summon/pin", {
             method: "POST",
             body: JSON.stringify(payload),
           });
+          if (disposed) return null;
           applyPayload(data);
           if (data?.result?.softLimitExceeded && data?.result?.warningMessage) {
             showToast(data.result.warningMessage);
           }
           return data;
         } catch (err) {
-          showToast(`切换督办状态失败：${err?.message || "请重试"}`);
+          if (!disposed) showToast(`切换督办状态失败：${err?.message || "请重试"}`);
           return null;
         }
       }
 
       async function postAction(payload) {
+        if (disposed) return null;
         try {
           const data = await requestJson("/plugins/focus-summon/action", {
             method: "POST",
             body: JSON.stringify(payload),
           });
+          if (disposed) return null;
           applyPayload(data);
           if (payload.action === "resetMetrics" || payload.action === "reset-metrics") {
             showToast("已清空本地防烂尾复盘统计");
@@ -1374,7 +1423,7 @@ window.__ModuleLoader__.load({
           }
           return data;
         } catch (err) {
-          showToast(`督办动作执行失败：${err?.message || "请重试"}`);
+          if (!disposed) showToast(`督办动作执行失败：${err?.message || "请重试"}`);
           return null;
         }
       }
@@ -1385,6 +1434,7 @@ window.__ModuleLoader__.load({
         notify();
         try {
           const data = await requestJson("/plugins/focus-summon/doctor", { method: "GET" });
+          if (disposed) return null;
           state = {
             ...state,
             doctorLoading: false,
@@ -1393,6 +1443,7 @@ window.__ModuleLoader__.load({
           notify();
           return data;
         } catch (err) {
+          if (disposed) return null;
           state = { ...state, doctorLoading: false };
           notify();
           showToast(`运行健康体检失败：${err?.message || "请重试"}`);
@@ -1401,15 +1452,17 @@ window.__ModuleLoader__.load({
       }
 
       async function postConfig(patch) {
+        if (disposed) return null;
         try {
           const data = await requestJson("/plugins/focus-summon/config", {
             method: "POST",
             body: JSON.stringify(patch),
           });
+          if (disposed) return null;
           applyPayload(data);
           return data;
         } catch (err) {
-          showToast(`更新配置失败：${err?.message || "请重试"}`);
+          if (!disposed) showToast(`更新配置失败：${err?.message || "请重试"}`);
           return null;
         }
       }

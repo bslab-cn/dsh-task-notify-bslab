@@ -12,6 +12,7 @@ struct HudCommand: Decodable {
     var remainingMs: Int?
     var totalMs: Int?
     var snoozeMinutes: Int?
+    var waitingSince: Int64?
 }
 
 // MARK: - 零焦点劫持悬浮面板
@@ -94,6 +95,7 @@ final class PreviewHudController: NSObject {
 
     private var currentSessionId: String = ""
     private var currentSnoozeMinutes: Int = 5
+    private var currentWaitingSince: Int64? = nil
     private var isVisible: Bool = false
 
     override init() {
@@ -225,6 +227,7 @@ final class PreviewHudController: NSObject {
     private func showHud(_ cmd: HudCommand) {
         currentSessionId = (cmd.sessionId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         currentSnoozeMinutes = max(1, min(120, cmd.snoozeMinutes ?? 5))
+        currentWaitingSince = cmd.waitingSince
 
         let title = (cmd.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let displayTitle = title.isEmpty ? (currentSessionId.isEmpty ? "督办线程" : currentSessionId) : title
@@ -299,34 +302,49 @@ final class PreviewHudController: NSObject {
 
     @objc private func onSummonClicked() {
         let sid = currentSessionId
+        let ws = currentWaitingSince
         hideHud(emitEvent: false)
-        emitEventJSON([
+        var payload: [String: Any] = [
             "event": "action",
             "action": "summon",
             "sessionId": sid
-        ])
+        ]
+        if let ws = ws {
+            payload["waitingSince"] = ws
+        }
+        emitEventJSON(payload)
     }
 
     @objc private func onSnoozeClicked() {
         let sid = currentSessionId
         let mins = currentSnoozeMinutes
+        let ws = currentWaitingSince
         hideHud(emitEvent: false)
-        emitEventJSON([
+        var payload: [String: Any] = [
             "event": "action",
             "action": "snooze",
             "sessionId": sid,
             "minutes": mins
-        ])
+        ]
+        if let ws = ws {
+            payload["waitingSince"] = ws
+        }
+        emitEventJSON(payload)
     }
 
     @objc private func onCloseClicked() {
         let sid = currentSessionId
+        let ws = currentWaitingSince
         hideHud(emitEvent: false)
-        emitEventJSON([
+        var payload: [String: Any] = [
             "event": "action",
             "action": "dismiss_hud",
             "sessionId": sid
-        ])
+        ]
+        if let ws = ws {
+            payload["waitingSince"] = ws
+        }
+        emitEventJSON(payload)
     }
 }
 
