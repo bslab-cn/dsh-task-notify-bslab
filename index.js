@@ -41,6 +41,7 @@ import {
   resolveSessionMeta,
 } from "./lib/host-helpers.js";
 import { registerFocusSlashCommand } from "./lib/slash-command.js";
+import { createPolicyIntegrator } from "./lib/external-policy.js";
 
 export const name = "dsh-focus-summon";
 export const inject = [];
@@ -209,6 +210,15 @@ export function createFocusSummonController(ctx, options = {}) {
     return sseHub.broadcast({ immediate });
   }
 
+  const policySync = createPolicyIntegrator({
+    sm,
+    metrics,
+    nowFn,
+    persistence,
+    bumpStateVersion,
+    broadcastState,
+  });
+
   function getSseStats() {
     return {
       ...sseHub.getStats(),
@@ -352,6 +362,7 @@ export function createFocusSummonController(ctx, options = {}) {
     if (res?.ok) {
       if (action === "snooze") {
         metrics.recordSnooze({ sessionId: sid, title: beforeEntry.title || sid }, now);
+        policySync.emitProcrastinationSignal(sid, res.snoozeCount, now);
       }
       previewHud.hide({ resetDismiss: true });
       bumpStateVersion();
@@ -566,6 +577,9 @@ export function createFocusSummonController(ctx, options = {}) {
         const recBefore = beforeSnap.pinnedSessions.find(
           (s) => s.sessionId === reconcileResult.sessionId,
         );
+        const recAfter = afterSnap.pinnedSessions.find(
+          (s) => s.sessionId === reconcileResult.sessionId,
+        );
         metrics.recordSnooze(
           {
             sessionId: reconcileResult.sessionId,
@@ -573,6 +587,7 @@ export function createFocusSummonController(ctx, options = {}) {
           },
           evalNow,
         );
+        if (recAfter) policySync.emitProcrastinationSignal(reconcileResult.sessionId, recAfter.snoozeCount, evalNow);
       }
       let deferredRecorded = 0;
       if (sceneDecision && sceneDecision.allowed === false) {
@@ -796,15 +811,18 @@ export function createFocusSummonController(ctx, options = {}) {
     let result;
     if (action === "unpin" || (action === "toggle" && alreadyPinned)) {
       result = sm.unpinSession(sessionId, reqNow);
+      if (result?.removed !== false) policySync.markUnpinned(sessionId);
     } else if (action === "archive") {
       result = sm.archiveSession(sessionId, reqNow);
       if (result?.ok !== false && result.removed !== false) {
+        policySync.markUnpinned(sessionId);
         if (beforeEntry?.phase === "summoned" && typeof beforeEntry.summonedAt === "number") {
           metrics.recordResponse(reqNow - beforeEntry.summonedAt);
         }
         metrics.recordArchive(reqNow);
       }
     } else {
+      policySync.markPinned(sessionId);
       result = sm.pinSession(sessionId, meta, reqNow);
       if (result?.ok && !result.alreadyPinned) {
         metrics.recordPin(reqNow);
@@ -994,6 +1012,7 @@ export function createFocusSummonController(ctx, options = {}) {
           { sessionId: targetSid, title: beforeEntry?.title || targetSid },
           actNow,
         );
+        policySync.emitProcrastinationSignal(targetSid, result.snoozeCount, actNow);
       }
     } else if (action === "snoozeTomorrow") {
       result = sm.snoozeUntilTomorrow(targetSid, actNow);
@@ -1002,10 +1021,12 @@ export function createFocusSummonController(ctx, options = {}) {
           { sessionId: targetSid, title: beforeEntry?.title || targetSid },
           actNow,
         );
+        policySync.emitProcrastinationSignal(targetSid, result.snoozeCount, actNow);
       }
     } else if (action === "archive") {
       result = sm.archiveSession(targetSid, actNow);
       if (result?.ok && result.removed !== false) {
+        if (targetSid) policySync.markUnpinned(targetSid);
         if (beforeEntry?.phase === "summoned" && typeof beforeEntry.summonedAt === "number") {
           metrics.recordResponse(actNow - beforeEntry.summonedAt);
         }
@@ -1216,6 +1237,7 @@ export function createFocusSummonController(ctx, options = {}) {
       typeof rawId === "string" || typeof rawId === "number" ? String(rawId).trim() : "";
     if (!sessionId) return;
     const meta = resolveSessionMeta(ctx, session, sessionId);
+    policySync.maybeAutoPin(sessionId, event, meta);
     dispatchSessionEvent(sessionId, event, meta);
   }
 
@@ -1270,7 +1292,7 @@ export function createFocusSummonController(ctx, options = {}) {
     return registerFocusSlashCommand({
       targetCtx,
       rootCtx: ctx,
-      sm,
+      sm: policySync.wrapStateMachineForSlash(),
       metrics,
       nowFn,
       runDoctor,
