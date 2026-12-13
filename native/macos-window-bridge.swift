@@ -909,6 +909,67 @@ enum FocusSummonBridgeCLI {
         "facetime"
     ]
 
+    /// 日常 IM 关键词：仅在检测到高优先级悬浮共享/通话条（hasFloatingOverlay == true）时才上报投屏线索
+    static let imKeywords: [String] = [
+        "feishu",
+        "lark",
+        "dingtalk",
+        "wework",
+        "wxwork",
+        "飞书",
+        "钉钉",
+        "企业微信"
+    ]
+
+    /// 独立投屏辅助进程特征（如 Zoom 屏幕共享守护进程 us.zoom.cpthost）
+    static let meetingHelperKeywords: [String] = [
+        "us.zoom.cpthost",
+        "cpthost",
+        "screenshare",
+        "sharehost"
+    ]
+
+    struct WindowFeatureStats {
+        var onScreenWindowCount: Int = 0
+        var hasFloatingOverlay: Bool = false
+    }
+
+    /// 仅使用零额外权限的窗口层与几何信息聚合各进程在屏窗口特征（严禁读取 kCGWindowName 以免触发录屏权限）
+    static func collectWindowFeaturesByPid() -> [Int32: WindowFeatureStats] {
+        var result: [Int32: WindowFeatureStats] = [:]
+        guard let rawList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return result
+        }
+        for info in rawList {
+            guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber else { continue }
+            let pid = pidNum.int32Value
+            if pid <= 0 { continue }
+
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            if alpha <= 0.05 { continue }
+
+            guard let rawBounds = info[kCGWindowBounds as String],
+                  CFGetTypeID(rawBounds as CFTypeRef) == CFDictionaryGetTypeID(),
+                  let rect = CGRect(dictionaryRepresentation: (rawBounds as! CFDictionary)) else {
+                continue
+            }
+
+            let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            var stats = result[pid] ?? WindowFeatureStats()
+            if layer == 0 {
+                if rect.width >= 200 && rect.height >= 160 {
+                    stats.onScreenWindowCount += 1
+                }
+            } else if layer > 0 {
+                if rect.width >= 80 && rect.height >= 24 {
+                    stats.hasFloatingOverlay = true
+                }
+            }
+            result[pid] = stats
+        }
+        return result
+    }
+
     static func isSystemAgent(bundleId: String?) -> Bool {
         guard let raw = bundleId else { return false }
         let bid = raw.lowercased()
@@ -1019,6 +1080,16 @@ enum FocusSummonBridgeCLI {
             }
         }
 
+        let windowFeatures = collectWindowFeaturesByPid()
+        var activeHelpers: [(bid: String, name: String)] = []
+        for app in apps where !app.isTerminated {
+            let bid = (app.bundleIdentifier ?? "").lowercased()
+            let name = (app.localizedName ?? "").lowercased()
+            if meetingHelperKeywords.contains(where: { kw in bid.contains(kw) || name.contains(kw) }) {
+                activeHelpers.append((bid: bid, name: name))
+            }
+        }
+
         var meetingApps: [[String: Any]] = []
         var seenKeys = Set<String>()
         for app in apps where !app.isTerminated {
@@ -1030,12 +1101,27 @@ enum FocusSummonBridgeCLI {
             if bid.isEmpty && name.isEmpty { continue }
 
             let isFront = app.processIdentifier == frontPid
+            let stats = windowFeatures[app.processIdentifier] ?? WindowFeatureStats()
+
             var matched = meetingKeywords.contains { kw in bid.contains(kw) || name.contains(kw) }
             if !matched && (bid.contains("keynote") || name.contains("keynote")) {
                 // Keynote 仅在前台全屏时视为演示中
                 matched = isFront && frontIsFullscreen
             }
+            if !matched && imKeywords.contains(where: { kw in bid.contains(kw) || name.contains(kw) }) {
+                // 飞书 / 钉钉 / 企业微信等日常 IM 仅在出现高优先级悬浮共享条时上报投屏线索
+                matched = stats.hasFloatingOverlay
+            }
             guard matched else { continue }
+
+            let isSelfHelper = meetingHelperKeywords.contains { kw in bid.contains(kw) || name.contains(kw) }
+            let matchedBrandKeywords = meetingKeywords.filter { kw in bid.contains(kw) || name.contains(kw) }
+            let hasMeetingHelper = isSelfHelper || activeHelpers.contains { helper in
+                if helper.bid.contains("us.zoom.cpthost") && (bid.contains("zoom") || name.contains("zoom")) {
+                    return true
+                }
+                return matchedBrandKeywords.contains { kw in helper.bid.contains(kw) || helper.name.contains(kw) }
+            }
 
             let dedupeKey = bid.isEmpty ? name : bid
             if seenKeys.contains(dedupeKey) { continue }
@@ -1043,7 +1129,11 @@ enum FocusSummonBridgeCLI {
             meetingApps.append([
                 "bundleId": rawBid,
                 "name": rawName,
-                "isFrontmost": isFront
+                "isFrontmost": isFront,
+                "isHidden": app.isHidden,
+                "onScreenWindowCount": stats.onScreenWindowCount,
+                "hasFloatingOverlay": stats.hasFloatingOverlay,
+                "hasMeetingHelper": hasMeetingHelper
             ])
             if meetingApps.count >= 12 { break }
         }

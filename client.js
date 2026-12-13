@@ -172,6 +172,36 @@ window.__ModuleLoader__.load({
       return `🔇 场景暂避中：${formatSceneBlockedLabel(sceneGuard.blockedReason)}`;
     }
 
+    const BYPASSABLE_SCENE_REASONS = new Set(["meeting_app", "fullscreen_app", "quiet_hours"]);
+
+    function isBypassableSceneReason(reason) {
+      return BYPASSABLE_SCENE_REASONS.has(reason);
+    }
+
+    function getSceneBypassRemainingMs(sceneBypassUntil, nowMs = Date.now()) {
+      if (typeof sceneBypassUntil !== "number" || !Number.isFinite(sceneBypassUntil)) return 0;
+      return Math.max(0, sceneBypassUntil - nowMs);
+    }
+
+    function hasBypassableDeferredSession(snapshot, sceneGuard) {
+      const pinned = Array.isArray(snapshot?.pinnedSessions) ? snapshot.pinnedSessions : [];
+      if (
+        pinned.some(
+          (item) => item && item.phase === "waiting_idle" && isBypassableSceneReason(item.deferredReason),
+        )
+      ) {
+        return true;
+      }
+      return Boolean(
+        sceneGuard && sceneGuard.allowed === false && isBypassableSceneReason(sceneGuard.blockedReason),
+      );
+    }
+
+    function formatSceneBypassLabel(remainingMs) {
+      const mins = Math.max(1, Math.ceil((Number(remainingMs) || 0) / 60_000));
+      return `${mins}m`;
+    }
+
     function formatCircuitNotice(health, nowMs = Date.now()) {
       const bridgeHealth = health && typeof health === "object" ? health.bridge : null;
       if (!bridgeHealth || bridgeHealth.circuitState !== "open") return "";
@@ -797,6 +827,33 @@ window.__ModuleLoader__.load({
           background: rgba(37, 99, 235, 0.14);
           color: var(--dsw-alias-label-primary, inherit);
         }
+        .dsh-fs-bypass-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          height: 28px;
+          padding: 0 10px;
+          border-radius: 999px;
+          border: 1px solid rgba(245, 158, 11, 0.5);
+          background: rgba(245, 158, 11, 0.14);
+          color: #f59e0b;
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+          white-space: nowrap;
+        }
+        .dsh-fs-bypass-btn[data-active="true"] {
+          border-color: rgba(34, 197, 94, 0.5);
+          background: rgba(34, 197, 94, 0.14);
+          color: #22c55e;
+        }
+        .dsh-fs-scene-note-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          flex-wrap: wrap;
+        }
         .dsh-fs-procrastination-pill {
           font-size: 11px;
           font-weight: 600;
@@ -986,6 +1043,7 @@ window.__ModuleLoader__.load({
         bridge: null,
         hud: null,
         sceneGuard: null,
+        sceneBypassUntil: null,
         pendingReturn: null,
         health: null,
         metrics: null,
@@ -1237,6 +1295,8 @@ window.__ModuleLoader__.load({
         const nextBridge = data.bridge !== undefined ? data.bridge : state.bridge;
         const nextHud = data.hud !== undefined ? data.hud : state.hud;
         const nextSceneGuard = data.sceneGuard !== undefined ? data.sceneGuard : state.sceneGuard;
+        const nextSceneBypassUntil =
+          data.sceneBypassUntil !== undefined ? data.sceneBypassUntil : state.sceneBypassUntil;
         const nextPendingReturn =
           data.pendingReturn !== undefined ? data.pendingReturn : state.pendingReturn;
         const nextHealth = data.health !== undefined ? data.health : state.health;
@@ -1301,6 +1361,7 @@ window.__ModuleLoader__.load({
           bridge: nextBridge,
           hud: nextHud,
           sceneGuard: nextSceneGuard,
+          sceneBypassUntil: nextSceneBypassUntil,
           pendingReturn: nextPendingReturn,
           health: nextHealth,
           metrics: nextMetrics,
@@ -1468,6 +1529,13 @@ window.__ModuleLoader__.load({
                 : "已重置原生调度桥，调度恢复正常",
             );
           }
+          if (payload.action === "bypassScene" || payload.action === "bypass-scene") {
+            const mins = Number(payload.minutes) || 60;
+            showToast(`已临时放行会议/全屏/免打扰限制 ${mins} 分钟（锁屏与系统弹窗仍严格保护）`);
+          }
+          if (payload.action === "clearSceneBypass" || payload.action === "clear-scene-bypass") {
+            showToast("已恢复防社死场景守卫");
+          }
           if (payload.action === "testSummon" || payload.action === "testReturn") {
             if (data?.bridgeRes?.ok) {
               showToast(
@@ -1626,8 +1694,22 @@ window.__ModuleLoader__.load({
       ensureStyleInjected();
       const store = createClientStore(ctx);
 
+      function useSceneBypassRemaining(sceneBypassUntil) {
+        const [nowMs, setNowMs] = ReactMod.useState(() => Date.now());
+        ReactMod.useEffect(() => {
+          if (typeof sceneBypassUntil !== "number" || sceneBypassUntil <= Date.now()) {
+            return undefined;
+          }
+          setNowMs(Date.now());
+          const timer = setInterval(() => setNowMs(Date.now()), 15_000);
+          return () => clearInterval(timer);
+        }, [sceneBypassUntil]);
+        return getSceneBypassRemainingMs(sceneBypassUntil, nowMs);
+      }
+
       function HeaderPinButton({ sessionId }) {
         const snap = useStoreSnapshot(store);
+        const bypassRemainingMs = useSceneBypassRemaining(snap.sceneBypassUntil);
         const sid = String(sessionId || "").trim();
         if (!sid) return null;
 
@@ -1635,6 +1717,7 @@ window.__ModuleLoader__.load({
         const isDeferred = Boolean(
           pinnedItem && pinnedItem.phase === "waiting_idle" && pinnedItem.deferredReason,
         );
+        const hasBypassable = hasBypassableDeferredSession(snap.snapshot, snap.sceneGuard);
         const badge = isDeferred
           ? {
               label: `场景暂避中：${formatSceneBlockedLabel(pinnedItem.deferredReason)}`,
@@ -1646,6 +1729,10 @@ window.__ModuleLoader__.load({
             : { label: "督办", tone: "idle", icon: "📌" };
 
         const handleClick = () => {
+          if (isDeferred) {
+            store.setOverviewOpen(true);
+            return;
+          }
           let title = "";
           try {
             title =
@@ -1666,22 +1753,58 @@ window.__ModuleLoader__.load({
         return h(
           "div",
           { className: "dsh-fs-header-group" },
-          h(
-            "button",
-            {
-              type: "button",
-              className: "dsh-fs-pin-btn",
-              "data-tone": badge.tone,
-              title: isDeferred
-                ? `${pinnedItem.deferredDetail || "当前场景不宜打扰"}；场景解除后将自动补呈报。点击可取消督办`
-                : pinnedItem
-                  ? "点击取消当前线程的督办护航"
-                  : "开启督办护航：完工或等待审批时自动弹至主屏",
-              onClick: handleClick,
-            },
-            h("span", null, badge.icon),
-            h("span", null, badge.label),
-          ),
+          isDeferred
+            ? h(
+                "span",
+                {
+                  className: "dsh-fs-pin-btn",
+                  "data-tone": badge.tone,
+                  role: "status",
+                  title: `${pinnedItem.deferredDetail || "当前场景不宜打扰"}；场景解除或临时放行后将自动补呈报`,
+                },
+                h("span", null, badge.icon),
+                h("span", null, badge.label),
+              )
+            : h(
+                "button",
+                {
+                  type: "button",
+                  className: "dsh-fs-pin-btn",
+                  "data-tone": badge.tone,
+                  title: pinnedItem
+                    ? "点击取消当前线程的督办护航"
+                    : "开启督办护航：完工或等待审批时自动弹至主屏",
+                  onClick: handleClick,
+                },
+                h("span", null, badge.icon),
+                h("span", null, badge.label),
+              ),
+          bypassRemainingMs > 0
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "dsh-fs-bypass-btn",
+                  "data-active": "true",
+                  "data-fs-action": "clearSceneBypass",
+                  title: `已临时放行非锁屏场景限制，剩余 ${formatCountdownText(bypassRemainingMs)}，点击取消放行`,
+                  onClick: () => void store.postAction({ action: "clearSceneBypass" }),
+                },
+                `🔓 放行中 ${formatSceneBypassLabel(bypassRemainingMs)} ✕`,
+              )
+            : hasBypassable
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-fs-bypass-btn",
+                    "data-fs-action": "bypassScene",
+                    title: "临时放行会议/全屏/免打扰限制 60 分钟并立即补呈报（锁屏与系统弹窗仍严格保护）",
+                    onClick: () => void store.postAction({ action: "bypassScene", minutes: 60 }),
+                  },
+                  "🔓 临时放行 60m",
+                )
+              : null,
           pinnedCount > 0
             ? h(
                 "button",
@@ -1710,6 +1833,8 @@ window.__ModuleLoader__.load({
         const snoozeMins = cfg.snoozeMinutes ?? 5;
         const extraQueueCount = Math.max(0, queue.length - 1);
         const axRevoked = shouldWarnAccessibilityRevoked(snap.bridge, snap.snapshot);
+        const bypassRemainingMs = useSceneBypassRemaining(snap.sceneBypassUntil);
+        const hasBypassableDeferred = hasBypassableDeferredSession(snap.snapshot, snap.sceneGuard);
 
         if (!active && previews.length === 0 && !snap.toast && !pendingReturn && !overviewOpen) {
           return null;
@@ -1976,6 +2101,41 @@ window.__ModuleLoader__.load({
                       "✕ 关闭",
                     ),
                   ),
+                  bypassRemainingMs > 0 || hasBypassableDeferred
+                    ? h(
+                        "div",
+                        { className: "dsh-fs-scene-note dsh-fs-scene-note-row" },
+                        h(
+                          "span",
+                          null,
+                          bypassRemainingMs > 0
+                            ? `🔓 已临时放行会议/全屏/免打扰，剩余 ${formatCountdownText(bypassRemainingMs)}（锁屏与系统弹窗仍保护）`
+                            : "🔇 存在因会议/全屏/免打扰暂避的线程，可临时放行",
+                        ),
+                        bypassRemainingMs > 0
+                          ? h(
+                              "button",
+                              {
+                                type: "button",
+                                className: "dsh-fs-btn",
+                                "data-fs-action": "clearSceneBypass",
+                                onClick: () => void store.postAction({ action: "clearSceneBypass" }),
+                              },
+                              "取消放行",
+                            )
+                          : h(
+                              "button",
+                              {
+                                type: "button",
+                                className: "dsh-fs-btn dsh-fs-btn-warn",
+                                "data-fs-action": "bypassScene",
+                                onClick: () =>
+                                  void store.postAction({ action: "bypassScene", minutes: 60 }),
+                              },
+                              "🔓 临时放行 60m",
+                            ),
+                      )
+                    : null,
                   h(
                     "div",
                     { className: "dsh-fs-overview-list" },
@@ -2216,6 +2376,8 @@ window.__ModuleLoader__.load({
               : "待机";
 
         const sceneGuardText = formatSceneGuardText(snap.sceneGuard);
+        const bypassRemainingMs = useSceneBypassRemaining(snap.sceneBypassUntil);
+        const hasBypassableDeferred = hasBypassableDeferredSession(snap.snapshot, snap.sceneGuard);
         const circuitNotice = formatCircuitNotice(snap.health);
         const axRevokedInSettings = shouldWarnAccessibilityRevoked(bridge, snap.snapshot);
         const quietStart = isValidHHMM(cfg.quietHoursStart) ? cfg.quietHoursStart : "22:30";
@@ -2488,11 +2650,41 @@ window.__ModuleLoader__.load({
               snap.lastVersion ? h("span", null, `状态版本：v${snap.lastVersion}`) : null,
             ),
             h("div", { className: "dsh-fs-section-title" }, "防社死智能避让"),
-            sceneGuardText
+            sceneGuardText || bypassRemainingMs > 0 || hasBypassableDeferred
               ? h(
                   "div",
-                  { className: "dsh-fs-scene-note" },
-                  `${sceneGuardText}（${snap.sceneGuard?.detail || "场景解除后自动补呈报"}）`,
+                  { className: "dsh-fs-scene-note dsh-fs-scene-note-row" },
+                  h(
+                    "span",
+                    null,
+                    bypassRemainingMs > 0
+                      ? `🔓 已临时放行非锁屏场景限制，剩余 ${formatCountdownText(bypassRemainingMs)}（锁屏与系统弹窗仍严格保护）`
+                      : `${sceneGuardText || "🔇 当前有线程因防社死规则暂避中"}${snap.sceneGuard?.detail ? `（${snap.sceneGuard.detail}）` : ""}`,
+                  ),
+                  bypassRemainingMs > 0
+                    ? h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "dsh-fs-btn",
+                          "data-fs-action": "clearSceneBypass",
+                          onClick: () => void store.postAction({ action: "clearSceneBypass" }),
+                        },
+                        "取消放行",
+                      )
+                    : hasBypassableDeferred
+                      ? h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "dsh-fs-btn dsh-fs-btn-warn",
+                            "data-fs-action": "bypassScene",
+                            onClick: () =>
+                              void store.postAction({ action: "bypassScene", minutes: 60 }),
+                          },
+                          "🔓 临时放行 60m",
+                        )
+                      : null,
                 )
               : null,
             renderToggleRow(
@@ -2976,6 +3168,10 @@ window.__ModuleLoader__.load({
     exports.computeReconnectDelayMs = computeReconnectDelayMs;
     exports.formatSceneBlockedLabel = formatSceneBlockedLabel;
     exports.formatSceneGuardText = formatSceneGuardText;
+    exports.isBypassableSceneReason = isBypassableSceneReason;
+    exports.getSceneBypassRemainingMs = getSceneBypassRemainingMs;
+    exports.hasBypassableDeferredSession = hasBypassableDeferredSession;
+    exports.formatSceneBypassLabel = formatSceneBypassLabel;
     exports.formatSummonOriginText = formatSummonOriginText;
     exports.isEditableEventTarget = isEditableEventTarget;
     exports.matchFocusShortcut = matchFocusShortcut;

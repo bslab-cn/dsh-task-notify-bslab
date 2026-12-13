@@ -35,12 +35,15 @@ import { evaluateSceneGuard } from "./lib/scene-guard.js";
 import { createMetricsTracker } from "./lib/metrics.js";
 import { buildDoctorReport, formatDoctorMarkdown } from "./lib/doctor.js";
 import {
+  clampSceneBypassMinutes,
   didTickMutateSnapshot,
   diffSessionTransition,
+  isQuietSleepActive,
   isSceneDecisionChanged,
   parseAgentErrorPayload,
   pickConfigPatch,
   pruneOrphanPinnedSessions,
+  resolveSchedulerPlan,
   resolveSessionMeta,
 } from "./lib/host-helpers.js";
 import { registerFocusSlashCommand } from "./lib/slash-command.js";
@@ -67,6 +70,10 @@ const ACTION_ALIAS = Object.freeze({
   "keep-on-primary": "keepOnPrimary",
   "keep_on_primary": "keepOnPrimary",
   "snooze-tomorrow": "snoozeTomorrow",
+  "bypass-scene": "bypassScene",
+  "bypass_scene": "bypassScene",
+  "clear-scene-bypass": "clearSceneBypass",
+  "clear_scene_bypass": "clearSceneBypass",
   "reset-bridge": "resetBridge",
   "reset-metrics": "resetMetrics",
 });
@@ -137,7 +144,10 @@ export function createFocusSummonController(ctx, options = {}) {
       : randomUUID();
   let disposed = false;
   let schedulerTimer = null;
-  let schedulerMode = "off"; // "off" | "waiting" | "snoozed" | "reconcile"
+  let schedulerMode = "off"; // "off" | "quiet_sleep" | "waiting_deferred" | "waiting" | "snoozed" | "reconcile"
+  let sceneBypassUntil = null;
+  const getActiveSceneBypassUntil = (now = nowFn()) =>
+    typeof sceneBypassUntil === "number" && sceneBypassUntil > now ? sceneBypassUntil : null;
   let tickRunning = false;
   let lastDisplayMode = null;
   let displayModeChangeCount = 0;
@@ -211,6 +221,7 @@ export function createFocusSummonController(ctx, options = {}) {
       pendingWork: sm.hasPendingWork(now),
       pendingReturn: windowOps.getPendingReturn(),
       sceneGuard: lastSceneDecision,
+      sceneBypassUntil: getActiveSceneBypassUntil(now),
       hud: typeof previewHud?.getStatus === "function" ? previewHud.getStatus() : null,
       health: buildHealth(),
       metrics: metrics.getSummary(now),
@@ -562,7 +573,11 @@ export function createFocusSummonController(ctx, options = {}) {
       const beforeSnap = sm.getSnapshot(tickNow);
       const work = sm.hasPendingWork(tickNow);
       const snoozeExpiring = work.hasSnoozed && work.nextSnoozeInMs <= 1200;
-      const needsSceneGuard = (work.hasReadyWaitingIdle ?? work.hasWaitingIdle) || snoozeExpiring;
+      const unblockedPending =
+        work.hasUnblockedReadyWaitingIdle ?? work.hasReadyWaitingIdle ?? work.hasWaitingIdle;
+      const inQuietSleepNow = isQuietSleepActive({ cfg, now: tickNow, sceneBypassUntil });
+      const needsSceneGuard = !inQuietSleepNow && (unblockedPending || snoozeExpiring);
+      const needsGuardEval = needsSceneGuard || (inQuietSleepNow && (unblockedPending || snoozeExpiring));
       const reconcileTargetBefore = cfg.enableNativeBridge ? sm.getReconcileCandidateInfo() : null;
       const needsReconcileProbe = reconcileTargetBefore !== null;
 
@@ -586,23 +601,20 @@ export function createFocusSummonController(ctx, options = {}) {
 
       const evalNow = nowFn();
       let sceneDecision = null;
-      if (needsSceneGuard) {
+      if (needsGuardEval) {
         const decision = evaluateSceneGuard({
           scene,
           config: cfg,
           now: evalNow,
           probeFailed: sceneProbeFailed,
+          bypassNonLockGuards: getActiveSceneBypassUntil(evalNow) !== null,
         });
         sceneDecision = decision;
         const nextSceneState = { ...decision, checkedAt: evalNow, scene };
-        if (isSceneDecisionChanged(lastSceneDecision, nextSceneState)) {
-          sceneChanged = true;
-        }
+        if (isSceneDecisionChanged(lastSceneDecision, nextSceneState)) sceneChanged = true;
         lastSceneDecision = nextSceneState;
       } else if (lastSceneDecision !== null) {
-        if (isSceneDecisionChanged(lastSceneDecision, null)) {
-          sceneChanged = true;
-        }
+        if (isSceneDecisionChanged(lastSceneDecision, null)) sceneChanged = true;
         lastSceneDecision = null;
       }
 
@@ -713,39 +725,26 @@ export function createFocusSummonController(ctx, options = {}) {
   function syncScheduler() {
     if (disposed) return;
     const cfg = sm.getConfig();
-    const work = sm.hasPendingWork(nowFn());
-
-    let desiredMode = "off";
-    let intervalMs = 0;
-
-    if (cfg.enabled) {
-      if (work.hasWaitingIdle) {
-        desiredMode = "waiting";
-        intervalMs = 400;
-      } else if (work.hasSnoozed) {
-        desiredMode = "snoozed";
-        intervalMs = 1000;
-      } else if (cfg.enableNativeBridge && sm.getReconcileCandidate() !== null) {
-        desiredMode = "reconcile";
-        intervalMs = 1500;
-      }
-    }
-
+    const now = nowFn();
+    const { mode: desiredMode, intervalMs } = resolveSchedulerPlan({
+      cfg,
+      work: sm.hasPendingWork(now),
+      now,
+      sceneBypassUntil,
+      lastSceneDecision,
+      reconcileCandidate: cfg.enableNativeBridge ? sm.getReconcileCandidate() : null,
+    });
     if (desiredMode === schedulerMode) return;
-
     if (schedulerTimer !== null) {
       clearInterval(schedulerTimer);
       schedulerTimer = null;
     }
     schedulerMode = desiredMode;
-
     if (desiredMode !== "off") {
       schedulerTimer = setInterval(() => {
         void runSchedulerTick();
       }, intervalMs);
-      if (typeof schedulerTimer.unref === "function") {
-        schedulerTimer.unref();
-      }
+      if (typeof schedulerTimer.unref === "function") schedulerTimer.unref();
     } else {
       syncPreviewHudHideIfNone();
     }
@@ -998,6 +997,19 @@ export function createFocusSummonController(ctx, options = {}) {
       bumpStateVersion();
       broadcastState({ immediate: true });
       replyJson(res, 200, { ok: true, action, reset: health !== null, bridge: bridgeStatus, health: buildHealth(), state: sm.getSnapshot(nowFn()) });
+      return;
+    }
+
+    if (action === "bypassScene" || action === "clearSceneBypass") {
+      const actNow = nowFn();
+      sceneBypassUntil =
+        action === "bypassScene" ? actNow + clampSceneBypassMinutes(body.minutes) * 60_000 : null;
+      bumpStateVersion();
+      syncScheduler();
+      broadcastState({ immediate: true });
+      await runSchedulerTick();
+      const resNow = nowFn();
+      replyJson(res, 200, { ok: true, action, sceneBypassUntil: getActiveSceneBypassUntil(resNow), pendingReturn: windowOps.getPendingReturn(), state: sm.getSnapshot(resNow), bridge: cachedBridgeStatus });
       return;
     }
 
@@ -1311,6 +1323,7 @@ export function createFocusSummonController(ctx, options = {}) {
       schedulerTimer = null;
     }
     schedulerMode = "off";
+    sceneBypassUntil = null;
     sseHub.closeAll();
     for (const d of activeDisposers) {
       try {
@@ -1406,6 +1419,7 @@ export function createFocusSummonController(ctx, options = {}) {
     flushPersistSync: () => persistence.flushPersistSync(),
     getPersistenceStats: () => persistence.getStats(),
     getSceneGuardState: () => lastSceneDecision,
+    getSceneBypassUntil: () => getActiveSceneBypassUntil(nowFn()),
     getPendingReturn: () => windowOps.getPendingReturn(),
     getSchedulerMode: () => schedulerMode,
     getWindowReconcileStats: () => ({
