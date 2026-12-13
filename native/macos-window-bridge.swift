@@ -1,0 +1,736 @@
+import Cocoa
+import ApplicationServices
+import Foundation
+
+// MARK: - 持久化数据结构
+
+struct BridgeRect: Codable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+
+    init(cgRect: CGRect) {
+        self.x = Double(cgRect.origin.x)
+        self.y = Double(cgRect.origin.y)
+        self.width = Double(cgRect.size.width)
+        self.height = Double(cgRect.size.height)
+    }
+
+    var cgRect: CGRect {
+        CGRect(x: x, y: y, width: width, height: height)
+    }
+}
+
+struct PreviousAppRecord: Codable {
+    var pid: Int32
+    var bundleId: String?
+    var name: String?
+}
+
+struct BridgeState: Codable {
+    var savedSidecarFrame: BridgeRect?
+    var savedDisplayId: UInt32?
+    var previousApp: PreviousAppRecord?
+    var summonedAtMs: Int64?
+}
+
+struct CLIOptions {
+    var command: String = "status"
+    var stateFile: String = ""
+    var widthRatio: Double = 0.72
+    var heightRatio: Double = 0.86
+    var warpCursor: Bool = false
+    var targetPid: Int32? = nil
+    var promptAX: Bool = false
+}
+
+// MARK: - 主程序入口（兼容 Swift 6 严格并发检查）
+
+@main
+enum FocusSummonBridgeCLI {
+    static func main() {
+        let code = run(args: Array(CommandLine.arguments.dropFirst()))
+        Foundation.exit(code)
+    }
+
+    static func run(args: [String]) -> Int32 {
+        let opts = parseOptions(args: args)
+
+        switch opts.command {
+        case "idle-ms":
+            let idle = queryIdleMetrics()
+            emitJSON([
+                "ok": true,
+                "idleMs": idle.idleMs,
+                "keyboardIdleMs": idle.keyboardIdleMs,
+                "mouseIdleMs": idle.mouseIdleMs,
+                "anyIdleMs": idle.anyIdleMs
+            ])
+            return 0
+
+        case "request-accessibility":
+            let trusted = checkAccessibility(prompt: true)
+            if !trusted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+            emitJSON([
+                "ok": true,
+                "accessibilityTrusted": trusted
+            ])
+            return 0
+
+        case "status":
+            let trusted = checkAccessibility(prompt: false)
+            let state = loadState(path: opts.stateFile)
+            let screensInfo = describeScreens()
+            let dshApp = findDSHApp(preferredPid: opts.targetPid)
+            var dshFrameDict: [String: Any]? = nil
+            var dshDisplayId: UInt32? = nil
+            var onPrimary: Bool? = nil
+            var hasWindow = false
+
+            if trusted, let app = dshApp, let win = primaryAXWindow(of: app.processIdentifier), let rect = readAXRect(win) {
+                hasWindow = true
+                dshFrameDict = rectToDict(rect)
+                let primary = primaryDisplayScreen()
+                if let pScreen = primary {
+                    let primaryHeight = coordinateOriginHeight()
+                    let matched = screenContaining(rect: rect, primaryHeight: primaryHeight)
+                    if let m = matched {
+                        let mId = screenDisplayID(m)
+                        dshDisplayId = mId
+                        onPrimary = (mId == screenDisplayID(pScreen))
+                    }
+                }
+            }
+
+            var payload: [String: Any] = [
+                "ok": true,
+                "platform": "darwin",
+                "accessibilityTrusted": trusted,
+                "displayCount": NSScreen.screens.count,
+                "mode": NSScreen.screens.count > 1 ? "dual" : "single",
+                "screens": screensInfo,
+                "dshRunning": dshApp != nil,
+                "dshHasWindow": hasWindow
+            ]
+            if let pid = dshApp?.processIdentifier { payload["dshPid"] = Int(pid) }
+            if let frame = dshFrameDict { payload["dshFrame"] = frame }
+            if let did = dshDisplayId { payload["dshDisplayId"] = Int(did) }
+            if let primaryFlag = onPrimary { payload["dshOnPrimary"] = primaryFlag }
+            if let frontApp = NSWorkspace.shared.frontmostApplication {
+                payload["frontmostApp"] = [
+                    "pid": Int(frontApp.processIdentifier),
+                    "bundleId": frontApp.bundleIdentifier ?? "",
+                    "name": frontApp.localizedName ?? ""
+                ]
+            }
+            if let savedFrame = state.savedSidecarFrame {
+                payload["savedSidecarFrame"] = rectToDict(savedFrame.cgRect)
+            }
+            if let prev = state.previousApp {
+                payload["previousApp"] = previousAppToDict(prev)
+            }
+            emitJSON(payload)
+            return 0
+
+        case "summon":
+            return handleSummon(opts: opts)
+
+        case "return":
+            return handleReturn(opts: opts)
+
+        default:
+            emitJSON([
+                "ok": false,
+                "error": "unknown_command",
+                "message": "不支持的子命令：\(opts.command)"
+            ])
+            return 2
+        }
+    }
+
+    // MARK: - 子命令实现
+
+    static func handleSummon(opts: CLIOptions) -> Int32 {
+        let trusted = checkAccessibility(prompt: opts.promptAX)
+        guard trusted else {
+            emitJSON([
+                "ok": false,
+                "error": "accessibility_not_trusted",
+                "accessibilityTrusted": false,
+                "message": "未授予 macOS 辅助功能权限，无法跨屏调度窗口"
+            ])
+            return 1
+        }
+
+        guard let dshApp = findDSHApp(preferredPid: opts.targetPid) else {
+            emitJSON([
+                "ok": false,
+                "error": "dsh_not_running",
+                "accessibilityTrusted": true,
+                "message": "未检测到正在运行的 DeepSeek Harness 主进程"
+            ])
+            return 1
+        }
+
+        var state = loadState(path: opts.stateFile)
+        // 记录前序前台应用（绝不把 DSH 自身误存为前序应用）
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != dshApp.processIdentifier {
+            state.previousApp = PreviousAppRecord(
+                pid: front.processIdentifier,
+                bundleId: front.bundleIdentifier,
+                name: front.localizedName
+            )
+        }
+
+        if dshApp.isHidden {
+            dshApp.unhide()
+            usleep(80_000)
+        }
+
+        var winOpt = primaryAXWindow(of: dshApp.processIdentifier)
+        if winOpt == nil {
+            usleep(80_000)
+            winOpt = primaryAXWindow(of: dshApp.processIdentifier)
+        }
+        guard let win = winOpt else {
+            // 即使暂未取得 AX 窗口，仍激活应用
+            dshApp.activate()
+            saveState(state, path: opts.stateFile)
+            emitJSON([
+                "ok": false,
+                "error": "dsh_window_not_found",
+                "accessibilityTrusted": true,
+                "message": "已找到进程但未获取主窗口句柄"
+            ])
+            return 1
+        }
+
+        unminimizeIfNeeded(win)
+        let screens = NSScreen.screens
+        let isDual = screens.count > 1
+
+        if isDual, let primary = primaryDisplayScreen() {
+            let primaryHeight = coordinateOriginHeight()
+            let primaryId = screenDisplayID(primary)
+            let primaryVisible = visibleQuartzRect(of: primary, primaryHeight: primaryHeight)
+
+            let currentRect = readAXRect(win)
+            let currentScreen = currentRect.flatMap { screenContaining(rect: $0, primaryHeight: primaryHeight) }
+            let currentDisplayId = currentScreen.map { screenDisplayID($0) }
+            let alreadyOnPrimary = (currentDisplayId == primaryId)
+
+            if let cur = currentRect, !alreadyOnPrimary {
+                // 仅当 DSH 当前不在主屏时保存副屏原位置，防止重复覆盖
+                state.savedSidecarFrame = BridgeRect(cgRect: cur)
+                state.savedDisplayId = currentDisplayId
+            }
+
+            let targetWidth = min(1860.0, max(480.0, floor(primaryVisible.width * CGFloat(clampRatio(opts.widthRatio)))))
+            let targetHeight = min(1180.0, max(360.0, floor(primaryVisible.height * CGFloat(clampRatio(opts.heightRatio)))))
+            let targetX = floor(primaryVisible.minX + (primaryVisible.width - targetWidth) / 2.0)
+            let targetY = floor(primaryVisible.minY + (primaryVisible.height - targetHeight) / 2.0)
+            let targetRect = clampRect(
+                CGRect(x: targetX, y: targetY, width: targetWidth, height: targetHeight),
+                into: primaryVisible
+            )
+
+            writeAXRect(win, rect: targetRect)
+            raiseAndActivate(window: win, app: dshApp)
+
+            if opts.warpCursor {
+                CGWarpMouseCursorPosition(CGPoint(x: targetRect.midX, y: targetRect.midY))
+            }
+
+            state.summonedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            saveState(state, path: opts.stateFile)
+
+            var payload: [String: Any] = [
+                "ok": true,
+                "mode": "dual",
+                "accessibilityTrusted": true,
+                "alreadyOnPrimary": alreadyOnPrimary,
+                "targetFrame": rectToDict(targetRect)
+            ]
+            if let savedFrame = state.savedSidecarFrame {
+                payload["savedSidecarFrame"] = rectToDict(savedFrame.cgRect)
+            }
+            if let prev = state.previousApp {
+                payload["previousApp"] = previousAppToDict(prev)
+            }
+            emitJSON(payload)
+            return 0
+        } else {
+            // 单屏兼容模式：取消最小化与隐藏并置顶激活
+            raiseAndActivate(window: win, app: dshApp)
+            let cur = readAXRect(win)
+            if opts.warpCursor, let c = cur {
+                CGWarpMouseCursorPosition(CGPoint(x: c.midX, y: c.midY))
+            }
+            state.summonedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+            saveState(state, path: opts.stateFile)
+
+            var payload: [String: Any] = [
+                "ok": true,
+                "mode": "single",
+                "accessibilityTrusted": true
+            ]
+            if let cur = cur {
+                payload["targetFrame"] = rectToDict(cur)
+            }
+            if let prev = state.previousApp {
+                payload["previousApp"] = previousAppToDict(prev)
+            }
+            emitJSON(payload)
+            return 0
+        }
+    }
+
+    static func handleReturn(opts: CLIOptions) -> Int32 {
+        let trusted = checkAccessibility(prompt: false)
+        var state = loadState(path: opts.stateFile)
+        let dshApp = findDSHApp(preferredPid: opts.targetPid)
+        let screens = NSScreen.screens
+        let isDual = screens.count > 1
+
+        var restoredFrame: CGRect? = nil
+        var actionMode = isDual ? "dual" : "single"
+
+        if isDual {
+            if trusted, let app = dshApp, let win = primaryAXWindow(of: app.processIdentifier) {
+                unminimizeIfNeeded(win)
+                let primaryHeight = coordinateOriginHeight()
+                if let sidecarScreen = selectTargetSidecarScreen(savedDisplayId: state.savedDisplayId) {
+                    let bounds = visibleQuartzRect(of: sidecarScreen, primaryHeight: primaryHeight)
+                    let desired = state.savedSidecarFrame?.cgRect ?? bounds
+                    let clamped = clampRect(desired, into: bounds)
+                    writeAXRect(win, rect: clamped)
+                    restoredFrame = clamped
+                }
+            }
+        } else {
+            // 单屏退回：温和隐藏 DSH 窗口，把主屏还给前序工作应用
+            actionMode = "single"
+            if let app = dshApp, !app.isHidden {
+                app.hide()
+            }
+        }
+
+        // 重新激活前序工作应用
+        var reactivated = false
+        if let prev = state.previousApp {
+            let dshPid = dshApp?.processIdentifier ?? -1
+            if prev.pid > 0 && prev.pid != dshPid,
+               let runningByPid = NSRunningApplication(processIdentifier: prev.pid),
+               !runningByPid.isTerminated {
+                reactivated = runningByPid.activate()
+            } else if let bid = prev.bundleId, !bid.isEmpty {
+                let candidates = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+                if let runningByBid = candidates.first(where: { $0.processIdentifier != dshPid && !$0.isTerminated }) {
+                    reactivated = runningByBid.activate()
+                }
+            }
+        }
+
+        let prevAppOut = state.previousApp
+        state.savedSidecarFrame = nil
+        state.savedDisplayId = nil
+        state.previousApp = nil
+        state.summonedAtMs = nil
+        saveState(state, path: opts.stateFile)
+
+        var payload: [String: Any] = [
+            "ok": true,
+            "mode": actionMode,
+            "accessibilityTrusted": trusted,
+            "reactivatedPreviousApp": reactivated
+        ]
+        if let restored = restoredFrame {
+            payload["restoredFrame"] = rectToDict(restored)
+        }
+        if let prev = prevAppOut {
+            payload["previousApp"] = previousAppToDict(prev)
+        }
+        emitJSON(payload)
+        return 0
+    }
+
+    // MARK: - 参数解析与状态读写
+
+    static func parseOptions(args: [String]) -> CLIOptions {
+        var opts = CLIOptions()
+        let home = NSHomeDirectory()
+        opts.stateFile = (home as NSString).appendingPathComponent(".dsh/focus-summon/bridge-state.json")
+
+        var index = 0
+        if index < args.count && !args[index].hasPrefix("--") {
+            opts.command = args[index]
+            index += 1
+        }
+
+        while index < args.count {
+            let flag = args[index]
+            switch flag {
+            case "--state-file":
+                if index + 1 < args.count {
+                    opts.stateFile = (args[index + 1] as NSString).expandingTildeInPath
+                    index += 2
+                } else {
+                    index += 1
+                }
+            case "--width-ratio":
+                if index + 1 < args.count, let v = Double(args[index + 1]) {
+                    opts.widthRatio = v
+                    index += 2
+                } else {
+                    index += 1
+                }
+            case "--height-ratio":
+                if index + 1 < args.count, let v = Double(args[index + 1]) {
+                    opts.heightRatio = v
+                    index += 2
+                } else {
+                    index += 1
+                }
+            case "--warp-cursor":
+                if index + 1 < args.count {
+                    let raw = args[index + 1].lowercased()
+                    opts.warpCursor = (raw == "1" || raw == "true" || raw == "yes")
+                    index += 2
+                } else {
+                    opts.warpCursor = true
+                    index += 1
+                }
+            case "--pid":
+                if index + 1 < args.count, let pid = Int32(args[index + 1]) {
+                    opts.targetPid = pid
+                    index += 2
+                } else {
+                    index += 1
+                }
+            case "--prompt-ax":
+                opts.promptAX = true
+                index += 1
+            default:
+                index += 1
+            }
+        }
+        return opts
+    }
+
+    static func loadState(path: String) -> BridgeState {
+        let url = URL(fileURLWithPath: path)
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(BridgeState.self, from: data) else {
+            return BridgeState()
+        }
+        return decoded
+    }
+
+    static func saveState(_ state: BridgeState, path: String) {
+        let url = URL(fileURLWithPath: path)
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        guard let data = try? JSONEncoder().encode(state) else { return }
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(ProcessInfo.processInfo.processIdentifier)")
+        do {
+            try data.write(to: tmp, options: .atomic)
+            _ = try? FileManager.default.replaceItemAt(url, withItemAt: tmp)
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.moveItem(at: tmp, to: url)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+        }
+    }
+
+    // MARK: - 权限与键鼠空闲检测
+
+    static func checkAccessibility(prompt: Bool) -> Bool {
+        if !prompt {
+            return AXIsProcessTrusted()
+        }
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
+    }
+
+    static func safeIdleMs(for eventType: CGEventType) -> Int {
+        let sec = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: eventType)
+        if sec.isNaN || sec.isInfinite || sec < 0 {
+            return 0
+        }
+        let clampedSec = min(sec, 86_400.0)
+        return Int(clampedSec * 1000.0)
+    }
+
+    static func queryIdleMetrics() -> (idleMs: Int, keyboardIdleMs: Int, mouseIdleMs: Int, anyIdleMs: Int) {
+        let keyDownMs = safeIdleMs(for: .keyDown)
+        let keyUpMs = safeIdleMs(for: .keyUp)
+        let flagsMs = safeIdleMs(for: .flagsChanged)
+        let keyboardIdleMs = min(keyDownMs, min(keyUpMs, flagsMs))
+
+        let mouseMoveMs = safeIdleMs(for: .mouseMoved)
+        let leftDownMs = safeIdleMs(for: .leftMouseDown)
+        let leftDragMs = safeIdleMs(for: .leftMouseDragged)
+        let rightDownMs = safeIdleMs(for: .rightMouseDown)
+        let scrollMs = safeIdleMs(for: .scrollWheel)
+        let mouseIdleMs = min(mouseMoveMs, min(leftDownMs, min(leftDragMs, min(rightDownMs, scrollMs))))
+
+        let anyType = CGEventType(rawValue: UInt32.max) ?? .null
+        let anyIdleMs = anyType == .null
+            ? min(keyboardIdleMs, mouseIdleMs)
+            : min(safeIdleMs(for: anyType), min(keyboardIdleMs, mouseIdleMs))
+
+        let idleMs = min(keyboardIdleMs, anyIdleMs)
+        return (idleMs, keyboardIdleMs, mouseIdleMs, anyIdleMs)
+    }
+
+    // MARK: - 屏幕与坐标转换
+
+    static func screenDisplayID(_ screen: NSScreen) -> CGDirectDisplayID {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+            .map { CGDirectDisplayID($0.uint32Value) } ?? 0
+    }
+
+    static func primaryDisplayScreen() -> NSScreen? {
+        let mainId = CGMainDisplayID()
+        return NSScreen.screens.first(where: { screenDisplayID($0) == mainId }) ?? NSScreen.screens.first
+    }
+
+    static func coordinateOriginHeight() -> CGFloat {
+        let originScreen = NSScreen.screens.first(where: { $0.frame.origin == .zero }) ?? NSScreen.screens.first
+        return originScreen?.frame.height ?? 0
+    }
+
+    static func visibleQuartzRect(of screen: NSScreen, primaryHeight: CGFloat) -> CGRect {
+        let vf = screen.visibleFrame
+        return CGRect(x: vf.minX, y: primaryHeight - vf.maxY, width: vf.width, height: vf.height)
+    }
+
+    static func fullQuartzRect(of screen: NSScreen, primaryHeight: CGFloat) -> CGRect {
+        let f = screen.frame
+        return CGRect(x: f.minX, y: primaryHeight - f.maxY, width: f.width, height: f.height)
+    }
+
+    static func screenContaining(rect: CGRect, primaryHeight: CGFloat) -> NSScreen? {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        for screen in NSScreen.screens {
+            let qf = fullQuartzRect(of: screen, primaryHeight: primaryHeight)
+            if qf.contains(center) {
+                return screen
+            }
+        }
+        var bestScreen: NSScreen? = nil
+        var bestArea: CGFloat = 0
+        for screen in NSScreen.screens {
+            let qf = fullQuartzRect(of: screen, primaryHeight: primaryHeight)
+            let inter = qf.intersection(rect)
+            if !inter.isNull {
+                let area = inter.width * inter.height
+                if area > bestArea {
+                    bestArea = area
+                    bestScreen = screen
+                }
+            }
+        }
+        return bestScreen ?? primaryDisplayScreen()
+    }
+
+    static func selectTargetSidecarScreen(savedDisplayId: UInt32?) -> NSScreen? {
+        guard let primary = primaryDisplayScreen() else { return nil }
+        let primaryId = screenDisplayID(primary)
+        let secondaries = NSScreen.screens.filter { screenDisplayID($0) != primaryId }
+        if secondaries.isEmpty { return nil }
+        if let savedId = savedDisplayId,
+           let matched = secondaries.first(where: { screenDisplayID($0) == savedId }) {
+            return matched
+        }
+        return secondaries.first
+    }
+
+    static func clampRect(_ rect: CGRect, into bounds: CGRect) -> CGRect {
+        let minW = min(420.0, bounds.width)
+        let minH = min(320.0, bounds.height)
+        let w = max(minW, min(rect.width, bounds.width))
+        let h = max(minH, min(rect.height, bounds.height))
+        let maxX = bounds.maxX - w
+        let maxY = bounds.maxY - h
+        let x = min(max(rect.minX, bounds.minX), maxX)
+        let y = min(max(rect.minY, bounds.minY), maxY)
+        return CGRect(x: floor(x), y: floor(y), width: floor(w), height: floor(h))
+    }
+
+    static func clampRatio(_ ratio: Double) -> Double {
+        if ratio.isNaN || ratio.isInfinite { return 0.72 }
+        return min(1.0, max(0.35, ratio))
+    }
+
+    static func describeScreens() -> [[String: Any]] {
+        let primary = primaryDisplayScreen()
+        let primaryId = primary.map { screenDisplayID($0) } ?? 0
+        let primaryHeight = coordinateOriginHeight()
+        return NSScreen.screens.map { screen in
+            let did = screenDisplayID(screen)
+            let visible = visibleQuartzRect(of: screen, primaryHeight: primaryHeight)
+            return [
+                "displayId": did,
+                "isPrimary": did == primaryId,
+                "localizedName": screen.localizedName,
+                "scaleFactor": screen.backingScaleFactor,
+                "visibleFrame": rectToDict(visible)
+            ]
+        }
+    }
+
+    // MARK: - 进程与 AX 窗口操作
+
+    static func findDSHApp(preferredPid: Int32?) -> NSRunningApplication? {
+        let apps = NSWorkspace.shared.runningApplications
+        if let pid = preferredPid,
+           let exact = apps.first(where: { $0.processIdentifier == pid && !$0.isTerminated }) {
+            return exact
+        }
+
+        let candidates = apps.filter { app in
+            guard !app.isTerminated, app.activationPolicy == .regular else { return false }
+            let bid = (app.bundleIdentifier ?? "").lowercased()
+            let name = (app.localizedName ?? "").lowercased()
+            return bid.contains("deepseek.dsh")
+                || bid.contains("deepseek.harness")
+                || name.contains("deepseek harness")
+        }
+
+        if let withWin = candidates.first(where: { primaryAXWindow(of: $0.processIdentifier) != nil }) {
+            return withWin
+        }
+        return candidates.first
+    }
+
+    static func primaryAXWindow(of pid: Int32) -> AXUIElement? {
+        let appElem = AXUIElementCreateApplication(pid)
+
+        var focusedRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
+           let win = focusedRef,
+           CFGetTypeID(win) == AXUIElementGetTypeID() {
+            let elem = win as! AXUIElement
+            if isUsableWindow(elem) { return elem }
+        }
+
+        var mainRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElem, kAXMainWindowAttribute as CFString, &mainRef) == .success,
+           let win = mainRef,
+           CFGetTypeID(win) == AXUIElementGetTypeID() {
+            let elem = win as! AXUIElement
+            if isUsableWindow(elem) { return elem }
+        }
+
+        var windowsRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+              let windows = windowsRef as? [AXUIElement] else {
+            return nil
+        }
+
+        for elem in windows where isUsableWindow(elem) {
+            return elem
+        }
+        return windows.first
+    }
+
+    static func isUsableWindow(_ win: AXUIElement) -> Bool {
+        var roleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, kAXRoleAttribute as CFString, &roleRef) == .success,
+           let role = roleRef as? String,
+           role != (kAXWindowRole as String) {
+            return false
+        }
+        if let rect = readAXRect(win) {
+            return rect.width >= 120 && rect.height >= 100
+        }
+        return true
+    }
+
+    static func unminimizeIfNeeded(_ win: AXUIElement) {
+        var minRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minRef) == .success,
+           let isMin = minRef as? Bool, isMin {
+            AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+    }
+
+    static func raiseAndActivate(window: AXUIElement, app: NSRunningApplication) {
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+        app.activate()
+    }
+
+    static func readAXRect(_ window: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posVal = posRef,
+              let sizeVal = sizeRef,
+              CFGetTypeID(posVal) == AXValueGetTypeID(),
+              CFGetTypeID(sizeVal) == AXValueGetTypeID() else {
+            return nil
+        }
+        var pt = CGPoint.zero
+        var sz = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &pt),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &sz) else {
+            return nil
+        }
+        return CGRect(origin: pt, size: sz)
+    }
+
+    static func writeAXRect(_ window: AXUIElement, rect: CGRect) {
+        var pt = rect.origin
+        var sz = rect.size
+        // 跨不同缩放屏幕双写两次，防止 macOS 窗口管理器吸附偏移
+        if let p = AXValueCreate(.cgPoint, &pt) {
+            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, p)
+        }
+        if let s = AXValueCreate(.cgSize, &sz) {
+            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, s)
+        }
+        if let p = AXValueCreate(.cgPoint, &pt) {
+            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, p)
+        }
+        if let s = AXValueCreate(.cgSize, &sz) {
+            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, s)
+        }
+    }
+
+    // MARK: - JSON 输出辅助
+
+    static func previousAppToDict(_ prev: PreviousAppRecord) -> [String: Any] {
+        [
+            "pid": Int(prev.pid),
+            "bundleId": prev.bundleId ?? "",
+            "name": prev.name ?? ""
+        ]
+    }
+
+    static func rectToDict(_ rect: CGRect) -> [String: Any] {
+        [
+            "x": Int(rect.origin.x.rounded()),
+            "y": Int(rect.origin.y.rounded()),
+            "width": Int(rect.size.width.rounded()),
+            "height": Int(rect.size.height.rounded())
+        ]
+    }
+
+    static func emitJSON(_ object: [String: Any]) {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: []),
+              let str = String(data: data, encoding: .utf8) else {
+            print("{\"ok\":false,\"error\":\"json_encode_failed\"}")
+            return
+        }
+        print(str)
+    }
+}

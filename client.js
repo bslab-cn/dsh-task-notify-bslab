@@ -1,0 +1,1054 @@
+window.__ModuleLoader__.load({
+  id: "dsh-focus-summon",
+  factory: (require) => {
+    var module = { exports: {} };
+    var exports = module.exports;
+    Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+
+    function resolveReact() {
+      try {
+        return require("react");
+      } catch {
+        return null;
+      }
+    }
+
+    const name = "dsh-focus-summon";
+    const inject = ["slots"];
+    const STYLE_ELEMENT_ID = "dsh-focus-summon-ui";
+
+    // =========================================================================
+    // 纯辅助函数（同步导出以便 Node 单元测试）
+    // =========================================================================
+
+    function formatPhaseBadge(phase, snoozeRemainingMs = 0) {
+      switch (phase) {
+        case "watching":
+          return { label: "护航中", tone: "watching", icon: "📌" };
+        case "waiting_idle":
+          return { label: "待呈报", tone: "waiting", icon: "⏳" };
+        case "summoned":
+          return { label: "糊脸督办", tone: "summoned", icon: "🎯" };
+        case "snoozed": {
+          const mins = Math.max(1, Math.ceil((Number(snoozeRemainingMs) || 0) / 60000));
+          return { label: `缓刑 ${mins}m`, tone: "snoozed", icon: "⏰" };
+        }
+        default:
+          return { label: "督办", tone: "idle", icon: "📌" };
+      }
+    }
+
+    function formatTriggerLabel(reason) {
+      switch (reason) {
+        case "turn-end":
+          return "任务完成";
+        case "approval":
+          return "等待审批";
+        case "question":
+          return "等待确认";
+        case "error":
+          return "执行异常";
+        case "snooze-expired":
+          return "缓刑到期";
+        case "manual":
+          return "手动拉起";
+        default:
+          return "等待处理";
+      }
+    }
+
+    function formatCountdownText(ms) {
+      const totalSec = Math.max(0, Math.ceil((Number(ms) || 0) / 1000));
+      if (totalSec >= 60) {
+        const mins = Math.floor(totalSec / 60);
+        const secs = totalSec % 60;
+        return secs > 0 ? `${mins} 分 ${secs} 秒` : `${mins} 分钟`;
+      }
+      return `${totalSec} 秒`;
+    }
+
+    function computePollIntervalMs(snapshot) {
+      if (!snapshot || !Array.isArray(snapshot.pinnedSessions) || snapshot.pinnedSessions.length === 0) {
+        return 5000;
+      }
+      if (
+        snapshot.activeSession ||
+        (Array.isArray(snapshot.waitingSessions) && snapshot.waitingSessions.length > 0)
+      ) {
+        return 600;
+      }
+      if (snapshot.pinnedSessions.some((item) => item.phase === "snoozed")) {
+        return 1500;
+      }
+      return 2000;
+    }
+
+    function shouldAutoOpenSummonedSession(prevActiveId, nextActiveId) {
+      if (!nextActiveId || typeof nextActiveId !== "string") return false;
+      return nextActiveId !== prevActiveId;
+    }
+
+    // =========================================================================
+    // 原生样式注入
+    // =========================================================================
+
+    function ensureStyleInjected() {
+      if (typeof document === "undefined") return;
+      if (document.getElementById(STYLE_ELEMENT_ID)) return;
+      const style = document.createElement("style");
+      style.id = STYLE_ELEMENT_ID;
+      style.textContent = `
+        .dsh-fs-pin-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          height: 28px;
+          padding: 0 10px;
+          border-radius: 999px;
+          border: 1px solid var(--dsw-alias-border-l2, rgba(128, 134, 148, 0.28));
+          background: var(--dsw-alias-bg-layer-2, rgba(128, 134, 148, 0.08));
+          color: var(--dsw-alias-label-secondary, inherit);
+          font-size: 12px;
+          font-weight: 500;
+          line-height: 1;
+          cursor: pointer;
+          transition: all 0.16s ease;
+          white-space: nowrap;
+        }
+        .dsh-fs-pin-btn:hover {
+          border-color: var(--dsw-alias-state-business-primary, #2563eb);
+          color: var(--dsw-alias-label-primary, inherit);
+        }
+        .dsh-fs-pin-btn[data-tone="watching"] {
+          border-color: rgba(37, 99, 235, 0.45);
+          background: rgba(37, 99, 235, 0.12);
+          color: #3b82f6;
+        }
+        .dsh-fs-pin-btn[data-tone="waiting"] {
+          border-color: rgba(245, 158, 11, 0.55);
+          background: rgba(245, 158, 11, 0.14);
+          color: #d97706;
+        }
+        .dsh-fs-pin-btn[data-tone="summoned"] {
+          border-color: rgba(220, 38, 38, 0.55);
+          background: rgba(220, 38, 38, 0.14);
+          color: #ef4444;
+        }
+        .dsh-fs-pin-btn[data-tone="snoozed"] {
+          border-color: rgba(139, 92, 246, 0.48);
+          background: rgba(139, 92, 246, 0.12);
+          color: #8b5cf6;
+        }
+
+        .dsh-fs-overlay-root {
+          position: fixed;
+          inset: 0;
+          pointer-events: none;
+          z-index: 1050;
+          display: flex;
+          flex-direction: column;
+          justify-content: space-between;
+          align-items: center;
+          padding: 12px 16px 18px;
+          box-sizing: border-box;
+        }
+        .dsh-fs-banner,
+        .dsh-fs-preview-bar,
+        .dsh-fs-toast {
+          pointer-events: auto;
+          background: var(--dsw-alias-bg-elevated, var(--dsw-alias-bg-base, rgba(28, 30, 36, 0.94)));
+          color: var(--dsw-alias-label-primary, inherit);
+          border: 1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.28));
+          box-shadow: 0 10px 30px rgba(0, 0, 0, 0.22);
+          backdrop-filter: blur(14px);
+          border-radius: 12px;
+        }
+        .dsh-fs-banner {
+          width: min(860px, calc(100vw - 32px));
+          padding: 10px 14px;
+          display: flex;
+          flex-wrap: wrap;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          border-color: rgba(59, 130, 246, 0.45);
+        }
+        .dsh-fs-banner-info {
+          display: flex;
+          flex-direction: column;
+          gap: 3px;
+          min-width: 220px;
+          flex: 1 1 320px;
+        }
+        .dsh-fs-banner-head {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .dsh-fs-badge {
+          display: inline-flex;
+          align-items: center;
+          padding: 2px 8px;
+          border-radius: 999px;
+          font-size: 11px;
+          font-weight: 600;
+          background: rgba(59, 130, 246, 0.16);
+          color: #60a5fa;
+        }
+        .dsh-fs-badge[data-reason="approval"],
+        .dsh-fs-badge[data-reason="question"] {
+          background: rgba(245, 158, 11, 0.18);
+          color: #f59e0b;
+        }
+        .dsh-fs-badge[data-reason="error"] {
+          background: rgba(239, 68, 68, 0.18);
+          color: #f87171;
+        }
+        .dsh-fs-title {
+          font-size: 13px;
+          font-weight: 600;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          max-width: 340px;
+        }
+        .dsh-fs-queue-pill {
+          font-size: 11px;
+          padding: 2px 7px;
+          border-radius: 999px;
+          background: var(--dsw-alias-bg-layer-2, rgba(148, 163, 184, 0.16));
+          color: var(--dsw-alias-label-secondary, inherit);
+        }
+        .dsh-fs-summary {
+          font-size: 12px;
+          color: var(--dsw-alias-label-secondary, rgba(127, 127, 127, 0.9));
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .dsh-fs-actions {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .dsh-fs-btn {
+          height: 28px;
+          padding: 0 10px;
+          border-radius: 8px;
+          border: 1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.3));
+          background: var(--dsw-alias-bg-layer-2, rgba(148, 163, 184, 0.12));
+          color: var(--dsw-alias-label-primary, inherit);
+          font-size: 12px;
+          font-weight: 500;
+          cursor: pointer;
+          transition: opacity 0.14s ease, transform 0.14s ease;
+          white-space: nowrap;
+        }
+        .dsh-fs-btn:hover {
+          opacity: 0.9;
+        }
+        .dsh-fs-btn:active {
+          transform: scale(0.98);
+        }
+        .dsh-fs-btn-primary {
+          border-color: rgba(34, 197, 94, 0.48);
+          background: rgba(34, 197, 94, 0.16);
+          color: #22c55e;
+        }
+        .dsh-fs-btn-warn {
+          border-color: rgba(139, 92, 246, 0.45);
+          background: rgba(139, 92, 246, 0.16);
+          color: #a78bfa;
+        }
+
+        .dsh-fs-preview-bar {
+          margin-top: auto;
+          padding: 8px 14px;
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          font-size: 12px;
+          border-color: rgba(245, 158, 11, 0.45);
+        }
+        .dsh-fs-toast {
+          padding: 7px 14px;
+          font-size: 12px;
+          border-color: rgba(245, 158, 11, 0.5);
+          margin-top: 8px;
+        }
+
+        .dsh-fs-settings-card {
+          display: flex;
+          flex-direction: column;
+          gap: 12px;
+          padding: 12px 0;
+          width: 100%;
+        }
+        .dsh-fs-settings-header {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          gap: 12px;
+        }
+        .dsh-fs-settings-title {
+          font-size: 14px;
+          font-weight: 600;
+          color: var(--dsw-alias-label-primary, inherit);
+        }
+        .dsh-fs-settings-desc {
+          font-size: 12px;
+          color: var(--dsw-alias-label-secondary, rgba(127, 127, 127, 0.9));
+          margin-top: 2px;
+        }
+        .dsh-fs-settings-grid {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+          padding: 10px 12px;
+          border-radius: 10px;
+          border: 1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.22));
+          background: var(--dsw-alias-bg-layer-2, rgba(148, 163, 184, 0.06));
+        }
+        .dsh-fs-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          flex-wrap: wrap;
+          font-size: 12px;
+        }
+        .dsh-fs-seg {
+          display: inline-flex;
+          gap: 4px;
+        }
+        .dsh-fs-seg-btn {
+          height: 24px;
+          padding: 0 9px;
+          border-radius: 6px;
+          border: 1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.28));
+          background: transparent;
+          color: var(--dsw-alias-label-secondary, inherit);
+          font-size: 12px;
+          cursor: pointer;
+        }
+        .dsh-fs-seg-btn[data-active="true"] {
+          border-color: var(--dsw-alias-state-business-primary, #2563eb);
+          background: rgba(37, 99, 235, 0.16);
+          color: var(--dsw-alias-state-business-primary, #3b82f6);
+          font-weight: 600;
+        }
+      `;
+      document.head.appendChild(style);
+    }
+
+    function removeStyleInjected() {
+      if (typeof document === "undefined") return;
+      const el = document.getElementById(STYLE_ELEMENT_ID);
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    }
+
+    // =========================================================================
+    // 客户端共享状态与通信控制器
+    // =========================================================================
+
+    function createClientStore(ctx) {
+      let state = {
+        snapshot: null,
+        bridge: null,
+        toast: null,
+        loading: false,
+      };
+      let prevActiveId = null;
+      let pollTimer = null;
+      let toastTimer = null;
+      let disposed = false;
+      const listeners = new Set();
+
+      function notify() {
+        for (const fn of listeners) {
+          try {
+            fn(state);
+          } catch {
+            // 忽略单组件通知异常
+          }
+        }
+      }
+
+      function showToast(message) {
+        if (!message) return;
+        state = { ...state, toast: message };
+        notify();
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => {
+          toastTimer = null;
+          state = { ...state, toast: null };
+          notify();
+        }, 4200);
+      }
+
+      function applyPayload(data) {
+        if (!data || typeof data !== "object") return;
+        const nextSnap = data.state || state.snapshot;
+        const nextBridge = data.bridge !== undefined ? data.bridge : state.bridge;
+        const nextActiveId = nextSnap?.activeSummonedSessionId || null;
+
+        if (shouldAutoOpenSummonedSession(prevActiveId, nextActiveId)) {
+          try {
+            ctx.get?.("uiWorkspace")?.openSession?.(nextActiveId);
+          } catch {
+            // 安全防御，避免宿主接口变化影响插件
+          }
+        }
+        prevActiveId = nextActiveId;
+        state = {
+          ...state,
+          snapshot: nextSnap,
+          bridge: nextBridge,
+        };
+        notify();
+      }
+
+      async function requestJson(url, options = {}) {
+        const res = await fetch(url, {
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          ...options,
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return res.json();
+      }
+
+      async function refresh(force = false) {
+        if (disposed) return;
+        try {
+          const url = force
+            ? "/plugins/focus-summon/state?force=1"
+            : "/plugins/focus-summon/state";
+          const data = await requestJson(url, { method: "GET" });
+          applyPayload(data);
+        } catch {
+          // 轮询出错静默忽略，待下次恢复
+        } finally {
+          scheduleNextPoll();
+        }
+      }
+
+      function scheduleNextPoll() {
+        if (disposed) return;
+        if (pollTimer) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+        if (listeners.size === 0) return;
+        const interval = computePollIntervalMs(state.snapshot);
+        pollTimer = setTimeout(() => {
+          void refresh(false);
+        }, interval);
+      }
+
+      async function postPin(payload) {
+        try {
+          const data = await requestJson("/plugins/focus-summon/pin", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          applyPayload(data);
+          if (data?.result?.softLimitExceeded && data?.result?.warningMessage) {
+            showToast(data.result.warningMessage);
+          }
+          return data;
+        } catch (err) {
+          showToast(`切换督办状态失败：${err?.message || "请重试"}`);
+          return null;
+        }
+      }
+
+      async function postAction(payload) {
+        try {
+          const data = await requestJson("/plugins/focus-summon/action", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          applyPayload(data);
+          if (payload.action === "testSummon" || payload.action === "testReturn") {
+            if (data?.bridgeRes?.ok) {
+              showToast(
+                payload.action === "testSummon"
+                  ? "已测试拉起至主屏居中位置"
+                  : "已测试退回副屏并还原焦点",
+              );
+            } else {
+              showToast(data?.bridgeRes?.message || "原生窗口调度未就绪，请检查辅助功能权限");
+            }
+          }
+          return data;
+        } catch (err) {
+          showToast(`督办动作执行失败：${err?.message || "请重试"}`);
+          return null;
+        }
+      }
+
+      async function postConfig(patch) {
+        try {
+          const data = await requestJson("/plugins/focus-summon/config", {
+            method: "POST",
+            body: JSON.stringify(patch),
+          });
+          applyPayload(data);
+          return data;
+        } catch (err) {
+          showToast(`更新配置失败：${err?.message || "请重试"}`);
+          return null;
+        }
+      }
+
+      function subscribe(fn) {
+        listeners.add(fn);
+        if (listeners.size === 1) {
+          void refresh(false);
+        }
+        return () => {
+          listeners.delete(fn);
+          if (listeners.size === 0 && pollTimer) {
+            clearTimeout(pollTimer);
+            pollTimer = null;
+          }
+        };
+      }
+
+      let focusListener = null;
+      let visibilityListener = null;
+
+      function attachWindowWakeListeners() {
+        if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+          focusListener = () => {
+            if (!disposed) void refresh(false);
+          };
+          window.addEventListener("focus", focusListener);
+        }
+        if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+          visibilityListener = () => {
+            if (!disposed && !document.hidden) void refresh(false);
+          };
+          document.addEventListener("visibilitychange", visibilityListener);
+        }
+      }
+
+      attachWindowWakeListeners();
+
+      function dispose() {
+        disposed = true;
+        if (pollTimer) clearTimeout(pollTimer);
+        if (toastTimer) clearTimeout(toastTimer);
+        if (focusListener && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+          window.removeEventListener("focus", focusListener);
+        }
+        if (visibilityListener && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+          document.removeEventListener("visibilitychange", visibilityListener);
+        }
+        listeners.clear();
+      }
+
+      return {
+        getState: () => state,
+        subscribe,
+        refresh,
+        postPin,
+        postAction,
+        postConfig,
+        showToast,
+        dispose,
+      };
+    }
+
+    function apply(ctx) {
+      const ReactMod = resolveReact();
+      const h = ReactMod?.createElement;
+      if (!h || typeof ReactMod?.useState !== "function" || typeof ReactMod?.useEffect !== "function") {
+        return () => {};
+      }
+      function useStoreSnapshot(storeObj) {
+        const [snap, setSnap] = ReactMod.useState(() => storeObj.getState());
+        ReactMod.useEffect(() => {
+          setSnap(storeObj.getState());
+          return storeObj.subscribe((next) => setSnap(next));
+        }, [storeObj]);
+        return snap;
+      }
+      ensureStyleInjected();
+      const store = createClientStore(ctx);
+
+      function HeaderPinButton({ sessionId }) {
+        const snap = useStoreSnapshot(store);
+        const sid = String(sessionId || "").trim();
+        if (!sid) return null;
+
+        const pinnedItem = snap.snapshot?.pinnedSessions?.find((s) => s.sessionId === sid) || null;
+        const badge = pinnedItem
+          ? formatPhaseBadge(pinnedItem.phase, pinnedItem.snoozeRemainingMs)
+          : { label: "督办", tone: "idle", icon: "📌" };
+
+        const handleClick = () => {
+          let title = "";
+          try {
+            title =
+              ctx.get?.("sessions")?.list?.getSnapshot?.()?.byId?.[sid]?.title || "";
+          } catch {
+            title = "";
+          }
+          void store.postPin({
+            sessionId: sid,
+            action: "toggle",
+            title,
+          });
+        };
+
+        return h(
+          "button",
+          {
+            type: "button",
+            className: "dsh-fs-pin-btn",
+            "data-tone": badge.tone,
+            title: pinnedItem
+              ? "点击取消当前线程的督办护航"
+              : "开启督办护航：完工或等待审批时自动弹至主屏",
+            onClick: handleClick,
+          },
+          h("span", null, badge.icon),
+          h("span", null, badge.label),
+        );
+      }
+
+      function FocusSummonOverlay() {
+        const snap = useStoreSnapshot(store);
+        const active = snap.snapshot?.activeSession || null;
+        const queue = snap.snapshot?.summonQueue || [];
+        const previews = snap.snapshot?.previewSessions || [];
+        const snoozeMins = snap.snapshot?.config?.snoozeMinutes ?? 5;
+        const extraQueueCount = Math.max(0, queue.length - 1);
+
+        if (!active && previews.length === 0 && !snap.toast) {
+          return null;
+        }
+
+        const openSession = (sid) => {
+          try {
+            ctx.get?.("uiWorkspace")?.openSession?.(sid);
+          } catch {
+            // 忽略异常
+          }
+        };
+
+        return h(
+          "div",
+          { className: "dsh-fs-overlay-root" },
+          active
+            ? h(
+                "div",
+                { className: "dsh-fs-banner" },
+                h(
+                  "div",
+                  { className: "dsh-fs-banner-info" },
+                  h(
+                    "div",
+                    { className: "dsh-fs-banner-head" },
+                    h(
+                      "span",
+                      {
+                        className: "dsh-fs-badge",
+                        "data-reason": active.triggerReason || "turn-end",
+                      },
+                      formatTriggerLabel(active.triggerReason),
+                    ),
+                    h("span", { className: "dsh-fs-title" }, active.title || active.sessionId),
+                    extraQueueCount > 0
+                      ? h(
+                          "span",
+                          { className: "dsh-fs-queue-pill" },
+                          `另有 ${extraQueueCount} 个待批`,
+                        )
+                      : null,
+                  ),
+                  active.lastSummary || active.triggerDetail
+                    ? h(
+                        "div",
+                        { className: "dsh-fs-summary" },
+                        active.lastSummary || active.triggerDetail,
+                      )
+                    : null,
+                ),
+                h(
+                  "div",
+                  { className: "dsh-fs-actions" },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "dsh-fs-btn",
+                      onClick: () => openSession(active.sessionId),
+                    },
+                    "🎯 切到该线程",
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "dsh-fs-btn",
+                      onClick: () =>
+                        void store.postAction({
+                          action: "dismiss",
+                          sessionId: active.sessionId,
+                        }),
+                    },
+                    "↩️ 退回副屏",
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "dsh-fs-btn dsh-fs-btn-warn",
+                      onClick: () =>
+                        void store.postAction({
+                          action: "snooze",
+                          sessionId: active.sessionId,
+                          minutes: snoozeMins,
+                        }),
+                    },
+                    `⏰ 缓刑 ${snoozeMins} 分钟`,
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "dsh-fs-btn dsh-fs-btn-primary",
+                      onClick: () =>
+                        void store.postAction({
+                          action: "archive",
+                          sessionId: active.sessionId,
+                        }),
+                    },
+                    "✅ 收尾归档",
+                  ),
+                ),
+              )
+            : null,
+          snap.toast ? h("div", { className: "dsh-fs-toast" }, snap.toast) : null,
+          previews.length > 0
+            ? h(
+                "div",
+                { className: "dsh-fs-preview-bar" },
+                h(
+                  "span",
+                  null,
+                  `⏳ 「${previews[0].title || previews[0].sessionId}」已就绪，停手后自动弹至主屏`,
+                ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-fs-btn",
+                    onClick: () =>
+                      void store.postAction({
+                        action: "summon",
+                        sessionId: previews[0].sessionId,
+                      }),
+                  },
+                  "立即拉起",
+                ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-fs-btn dsh-fs-btn-warn",
+                    onClick: () =>
+                      void store.postAction({
+                        action: "snooze",
+                        sessionId: previews[0].sessionId,
+                        minutes: snoozeMins,
+                      }),
+                  },
+                  "缓刑",
+                ),
+              )
+            : null,
+        );
+      }
+
+      function FocusSummonSettingsRow() {
+        const snap = useStoreSnapshot(store);
+        ReactMod.useEffect(() => {
+          void store.refresh(true);
+        }, []);
+
+        const cfg = snap.snapshot?.config || {
+          enabled: true,
+          autoReturnOnSubmit: true,
+          idleGuardMs: 2000,
+          snoozeMinutes: 5,
+          maxPinnedSessions: 2,
+        };
+        const bridge = snap.bridge || {};
+        const displayModeText =
+          bridge.supported === false
+            ? "非 macOS（纯前端提示模式）"
+            : bridge.binaryMissing
+              ? "原生调度桥未编译"
+              : bridge.mode === "dual"
+                ? `双屏物理调度（共 ${bridge.displayCount || 2} 块屏幕）`
+                : bridge.mode === "single"
+                  ? "单屏兼容模式"
+                  : "正在检测屏幕状态";
+
+        const axText =
+          bridge.accessibilityTrusted === true
+            ? "已授权 ✅"
+            : bridge.accessibilityTrusted === false
+              ? "未授权 ⚠️（需开启辅助功能权限）"
+              : "未知";
+
+        return h(
+          "div",
+          { className: "dsh-fs-settings-card" },
+          h(
+            "div",
+            { className: "dsh-fs-settings-header" },
+            h(
+              "div",
+              null,
+              h("div", { className: "dsh-fs-settings-title" }, "防烂尾 · 主屏糊脸督办"),
+              h(
+                "div",
+                { className: "dsh-fs-settings-desc" },
+                "仅对主动点亮「📌 督办」的线程生效：完工或待批时弹至主屏居中，批完自动退回副屏并还原焦点。",
+              ),
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "dsh-fs-seg-btn",
+                "data-active": String(Boolean(cfg.enabled)),
+                onClick: () => void store.postConfig({ enabled: !cfg.enabled }),
+              },
+              cfg.enabled ? "已启用" : "已暂停",
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsh-fs-settings-grid" },
+            h(
+              "div",
+              { className: "dsh-fs-row" },
+              h("span", null, "批完自动退回副屏"),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "dsh-fs-seg-btn",
+                  "data-active": String(Boolean(cfg.autoReturnOnSubmit)),
+                  onClick: () =>
+                    void store.postConfig({
+                      autoReturnOnSubmit: !cfg.autoReturnOnSubmit,
+                    }),
+                },
+                cfg.autoReturnOnSubmit ? "开启" : "关闭",
+              ),
+            ),
+            h(
+              "div",
+              { className: "dsh-fs-row" },
+              h("span", null, "防打字停手缓冲"),
+              h(
+                "div",
+                { className: "dsh-fs-seg" },
+                [1000, 2000, 3000, 5000].map((ms) =>
+                  h(
+                    "button",
+                    {
+                      key: ms,
+                      type: "button",
+                      className: "dsh-fs-seg-btn",
+                      "data-active": String(cfg.idleGuardMs === ms),
+                      onClick: () => void store.postConfig({ idleGuardMs: ms }),
+                    },
+                    `${ms / 1000}s`,
+                  ),
+                ),
+              ),
+            ),
+            h(
+              "div",
+              { className: "dsh-fs-row" },
+              h("span", null, "默认缓刑时长"),
+              h(
+                "div",
+                { className: "dsh-fs-seg" },
+                [3, 5, 10, 15].map((mins) =>
+                  h(
+                    "button",
+                    {
+                      key: mins,
+                      type: "button",
+                      className: "dsh-fs-seg-btn",
+                      "data-active": String(cfg.snoozeMinutes === mins),
+                      onClick: () => void store.postConfig({ snoozeMinutes: mins }),
+                    },
+                    `${mins}m`,
+                  ),
+                ),
+              ),
+            ),
+            h(
+              "div",
+              { className: "dsh-fs-row" },
+              h("span", null, "建议同时督办上限（软限流）"),
+              h(
+                "div",
+                { className: "dsh-fs-seg" },
+                [1, 2, 3].map((cnt) =>
+                  h(
+                    "button",
+                    {
+                      key: cnt,
+                      type: "button",
+                      className: "dsh-fs-seg-btn",
+                      "data-active": String(cfg.maxPinnedSessions === cnt),
+                      onClick: () => void store.postConfig({ maxPinnedSessions: cnt }),
+                    },
+                    `${cnt} 个`,
+                  ),
+                ),
+              ),
+            ),
+            h(
+              "div",
+              { className: "dsh-fs-row" },
+              h("span", null, `调度模式：${displayModeText}`),
+              h("span", null, `辅助功能：${axText}`),
+            ),
+            h(
+              "div",
+              { className: "dsh-fs-row" },
+              h("span", null, "实时物理验证"),
+              h(
+                "div",
+                { className: "dsh-fs-actions" },
+                bridge.accessibilityTrusted === false
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-btn dsh-fs-btn-warn",
+                        onClick: () =>
+                          void store.postAction({ action: "requestAccessibility" }),
+                      },
+                      "一键去授权",
+                    )
+                  : null,
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-fs-btn",
+                    onClick: () => void store.postAction({ action: "testSummon" }),
+                  },
+                  "试拉至主屏",
+                ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-fs-btn",
+                    onClick: () => void store.postAction({ action: "testReturn" }),
+                  },
+                  "试退回副屏",
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      const disposers = [];
+      if (ctx?.slots?.inject && ctx?.slots?.register) {
+        disposers.push(
+          ctx.slots.inject("conversation.session.header.actions", () =>
+            ctx.slots.register(
+              {
+                name: "conversation.session.header.actions",
+                id: "dsh-focus-summon-header-pin",
+                order: 15,
+                inject: (sessionId) => ({ sessionId }),
+              },
+              HeaderPinButton,
+            ),
+          ),
+        );
+        disposers.push(
+          ctx.slots.inject("shell.overlay", () =>
+            ctx.slots.register(
+              {
+                name: "shell.overlay",
+                id: "dsh-focus-summon-overlay",
+                order: 1050,
+              },
+              FocusSummonOverlay,
+            ),
+          ),
+        );
+        disposers.push(
+          ctx.slots.inject("settings.general.item", () =>
+            ctx.slots.register(
+              {
+                name: "settings.general.item",
+                id: "focus-summon",
+                order: 14,
+              },
+              FocusSummonSettingsRow,
+            ),
+          ),
+        );
+      }
+
+      let cleanedUp = false;
+      const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        for (const dispose of disposers) {
+          try {
+            if (typeof dispose === "function") dispose();
+            else dispose?.dispose?.();
+          } catch {
+            // 忽略卸载异常
+          }
+        }
+        store.dispose();
+        removeStyleInjected();
+      };
+
+      if (ctx && typeof ctx.effect === "function") {
+        ctx.effect(() => cleanup);
+      }
+
+      return cleanup;
+    }
+
+    exports.name = name;
+    exports.inject = inject;
+    exports.apply = apply;
+    exports.formatPhaseBadge = formatPhaseBadge;
+    exports.formatTriggerLabel = formatTriggerLabel;
+    exports.formatCountdownText = formatCountdownText;
+    exports.computePollIntervalMs = computePollIntervalMs;
+    exports.shouldAutoOpenSummonedSession = shouldAutoOpenSummonedSession;
+
+    return module.exports;
+  },
+});

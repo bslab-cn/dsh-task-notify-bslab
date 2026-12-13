@@ -1,0 +1,16 @@
+# dsh-focus-summon bundle patch
+- insert:
+    - id: focus-summon
+      name: "dsh-focus-summon"
+      config:
+        enabled: true
+        idleGuardMs: 2000
+        previewLeadMs: 3000
+        snoozeMinutes: 5
+        autoReturnDelayMs: 300
+        maxPinnedSessions: 2
+        autoReturnOnSubmit: true
+        warpCursor: false
+        summonWidthRatio: 0.72
+        summonHeightRatio: 0.86
+        enableNativeBridge: true

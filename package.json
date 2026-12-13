@@ -1,0 +1,59 @@
+{
+  "name": "dsh-focus-summon",
+  "version": "0.1.0",
+  "description": "AI 时代的物理级注意力回收插件（DeepSeek Harness 原生插件）：钦点护航线程完工或待批时自动弹出主屏居中呈报，批完自动退回副屏并还原主屏前序焦点，支持防打字缓冲、缓刑倒计时与单双屏兼容。",
+  "type": "module",
+  "license": "MIT",
+  "main": "./index.js",
+  "exports": {
+    ".": {
+      "import": "./index.js",
+      "default": "./index.js"
+    },
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "lib/",
+    "native/macos-window-bridge.swift",
+    "scripts/",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.5"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "slots"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "test": "node --test ./test/*.test.mjs",
+    "build:bridge": "node ./scripts/build-bridge.mjs",
+    "install:desktop": "node ./scripts/install-desktop.mjs",
+    "uninstall:desktop": "node ./scripts/install-desktop.mjs --uninstall",
+    "status:desktop": "node ./scripts/install-desktop.mjs --status"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "react": "^18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  }
+}
