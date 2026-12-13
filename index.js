@@ -30,6 +30,15 @@ import {
 import { createWindowBridge } from "./lib/window-bridge.js";
 import { createPreviewHudController } from "./lib/preview-hud.js";
 import { evaluateSceneGuard } from "./lib/scene-guard.js";
+import { createMetricsTracker } from "./lib/metrics.js";
+import { buildDoctorReport, formatDoctorMarkdown } from "./lib/doctor.js";
+import {
+  didTickMutateSnapshot,
+  isSceneDecisionChanged,
+  pickConfigPatch,
+  resolveSessionMeta,
+} from "./lib/host-helpers.js";
+import { registerFocusSlashCommand } from "./lib/slash-command.js";
 
 export const name = "dsh-focus-summon";
 export const inject = [];
@@ -51,103 +60,14 @@ const ACTION_ALIAS = Object.freeze({
   "cancel-return": "cancelReturn",
   "snooze-tomorrow": "snoozeTomorrow",
   "reset-bridge": "resetBridge",
+  "reset-metrics": "resetMetrics",
 });
-
-function pickConfigPatch(input) {
-  if (!input || typeof input !== "object") return {};
-  const patch = {};
-  for (const key of Object.keys(DEFAULT_CONFIG)) {
-    if (Object.prototype.hasOwnProperty.call(input, key) && input[key] !== undefined) {
-      patch[key] = input[key];
-    }
-  }
-  return patch;
-}
-
-function readTrimmedString(val) {
-  return typeof val === "string" ? val.trim() : "";
-}
-
-function resolveSessionMeta(ctx, session, sessionId) {
-  let title = readTrimmedString(session?.header?.title) || readTrimmedString(session?.title);
-  let cwd = readTrimmedString(session?.header?.cwd) || readTrimmedString(session?.cwd);
-
-  if (!title || !cwd) {
-    const sessionsSvc = ctx?.get?.("sessions") ?? ctx?.sessions;
-    if (sessionsSvc) {
-      let found = null;
-      if (typeof sessionsSvc.get === "function") {
-        found = sessionsSvc.get(sessionId);
-      }
-      if (!found && typeof sessionsSvc.values === "function") {
-        for (const item of sessionsSvc.values()) {
-          const rawItemId = item?.header?.id ?? item?.id;
-          const itemId =
-            typeof rawItemId === "string" || typeof rawItemId === "number"
-              ? String(rawItemId).trim()
-              : "";
-          if (itemId === sessionId) {
-            found = item;
-            break;
-          }
-        }
-      }
-      if (!found && typeof sessionsSvc.list?.getSnapshot === "function") {
-        found = sessionsSvc.list.getSnapshot()?.byId?.[sessionId] ?? null;
-      }
-      if (found) {
-        if (!title) {
-          title = readTrimmedString(found?.header?.title) || readTrimmedString(found?.title);
-        }
-        if (!cwd) {
-          cwd = readTrimmedString(found?.header?.cwd) || readTrimmedString(found?.cwd);
-        }
-      }
-    }
-  }
-
-  return { title, cwd };
-}
-
-function sceneBlockKey(decision) {
-  if (!decision || decision.allowed !== false) return null;
-  return `${decision.blockedReason || ""}|${decision.detail || ""}`;
-}
-
-function isSceneDecisionChanged(prev, next) {
-  return sceneBlockKey(prev) !== sceneBlockKey(next);
-}
-
-function didTickMutateSnapshot(beforeSnap, afterSnap) {
-  if (beforeSnap.activeSummonedSessionId !== afterSnap.activeSummonedSessionId) return true;
-  if (beforeSnap.summonQueue.length !== afterSnap.summonQueue.length) return true;
-  for (let i = 0; i < beforeSnap.summonQueue.length; i += 1) {
-    if (beforeSnap.summonQueue[i] !== afterSnap.summonQueue[i]) return true;
-  }
-  if (beforeSnap.pinnedSessions.length !== afterSnap.pinnedSessions.length) return true;
-  for (let i = 0; i < beforeSnap.pinnedSessions.length; i += 1) {
-    const a = beforeSnap.pinnedSessions[i];
-    const b = afterSnap.pinnedSessions[i];
-    if (
-      a.sessionId !== b.sessionId ||
-      a.phase !== b.phase ||
-      Boolean(a.previewActive) !== Boolean(b.previewActive) ||
-      a.triggerReason !== b.triggerReason ||
-      (a.deferredReason ?? null) !== (b.deferredReason ?? null) ||
-      (a.deferredDetail ?? null) !== (b.deferredDetail ?? null) ||
-      (a.snoozeCount ?? 0) !== (b.snoozeCount ?? 0) ||
-      Boolean(a.procrastinationWarning) !== Boolean(b.procrastinationWarning)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
 
 export function createFocusSummonController(ctx, options = {}) {
   const patchConfig = pickConfigPatch(options.config);
   const stateFile = options.stateFile === undefined ? getDefaultStateFile() : options.stateFile;
   const nowFn = options.now ?? (() => Date.now());
+  const runtimePlatform = options.platform ?? process.platform;
   const bridge =
     options.bridge ??
     createWindowBridge({
@@ -170,6 +90,7 @@ export function createFocusSummonController(ctx, options = {}) {
   const sm = createFocusSummonStateMachine(
     normalizeConfig({ ...DEFAULT_CONFIG, ...patchConfig, ...userConfig }),
   );
+  const metrics = createMetricsTracker(persistedSnapshot?.data?.metrics);
 
   // 恢复持久化会话清单，同时严格维持 DEFAULT_CONFIG < patchConfig < persisted.userConfig 优先级
   if (persistedSnapshot?.data) {
@@ -178,7 +99,15 @@ export function createFocusSummonController(ctx, options = {}) {
   }
 
   const serializePersistedState = () =>
-    JSON.stringify({ ...sm.exportPersistedState(), userConfig: { ...userConfig } }, null, 2);
+    JSON.stringify(
+      {
+        ...sm.exportPersistedState(),
+        userConfig: { ...userConfig },
+        metrics: metrics.exportData(),
+      },
+      null,
+      2,
+    );
 
   const initialSerialized =
     persistedSnapshot?.raw && persistedSnapshot.raw === serializePersistedState()
@@ -212,6 +141,35 @@ export function createFocusSummonController(ctx, options = {}) {
   let dedupedWindowActionCount = 0;
   let lastSceneDecision = null;
   let stateVersion = 1;
+  const recordedDeferredKeys = new Set();
+
+  function recordDeferredOnce(sessionId, waitingSince, reason, now) {
+    if (!sessionId || !reason) return false;
+    const key = `${sessionId}:${waitingSince ?? ""}:${reason}`;
+    if (recordedDeferredKeys.has(key)) return false;
+    if (recordedDeferredKeys.size >= 200) {
+      const oldest = recordedDeferredKeys.values().next().value;
+      if (oldest !== undefined) recordedDeferredKeys.delete(oldest);
+    }
+    recordedDeferredKeys.add(key);
+    metrics.recordDeferred(reason, now);
+    return true;
+  }
+
+  function recordSummonsFromSnapshots(beforeSnap, afterSnap, now) {
+    const beforeMap = new Map(
+      (beforeSnap?.pinnedSessions || []).map((item) => [item.sessionId, item]),
+    );
+    let count = 0;
+    for (const afterItem of afterSnap?.pinnedSessions || []) {
+      const prev = beforeMap.get(afterItem.sessionId);
+      if (afterItem.phase === "summoned" && prev?.phase !== "summoned") {
+        metrics.recordSummon({ origin: afterItem.summonOrigin || "auto_moved" }, now);
+        count += 1;
+      }
+    }
+    return count;
+  }
 
   function bumpStateVersion() {
     stateVersion += 1;
@@ -243,6 +201,7 @@ export function createFocusSummonController(ctx, options = {}) {
       sceneGuard: lastSceneDecision,
       hud: typeof previewHud?.getStatus === "function" ? previewHud.getStatus() : null,
       health: buildHealth(),
+      metrics: metrics.getSummary(now),
     };
   }
 
@@ -328,13 +287,21 @@ export function createFocusSummonController(ctx, options = {}) {
       previewHud.hide({ resetDismiss: false });
       return;
     }
+    const now = nowFn();
+    const beforeSnap = sm.getSnapshot(now);
+    const beforeEntry = beforeSnap.pinnedSessions.find((s) => s.sessionId === sid) || null;
     const res =
       action === "summon"
-        ? sm.summonNow(sid, nowFn())
+        ? sm.summonNow(sid, now)
         : action === "snooze"
-          ? sm.snoozeSession(sid, msg.minutes, nowFn())
+          ? sm.snoozeSession(sid, msg.minutes, now)
           : null;
     if (res?.ok) {
+      if (action === "summon") {
+        recordSummonsFromSnapshots(beforeSnap, sm.getSnapshot(now), now);
+      } else if (action === "snooze") {
+        metrics.recordSnooze({ sessionId: sid, title: beforeEntry?.title || sid }, now);
+      }
       previewHud.hide({ resetDismiss: true });
       bumpStateVersion();
       persistence.flushPersistSync();
@@ -621,12 +588,45 @@ export function createFocusSummonController(ctx, options = {}) {
       }
 
       const afterSnap = sm.getSnapshot(evalNow);
+      const newlySummoned = recordSummonsFromSnapshots(beforeSnap, afterSnap, evalNow);
+      if (reconcileResult.reconciled && reconcileResult.action === "snoozed") {
+        const recBefore = beforeSnap.pinnedSessions.find(
+          (s) => s.sessionId === reconcileResult.sessionId,
+        );
+        metrics.recordSnooze(
+          {
+            sessionId: reconcileResult.sessionId,
+            title: recBefore?.title || reconcileResult.sessionId,
+          },
+          evalNow,
+        );
+      }
+      let deferredRecorded = 0;
+      if (sceneDecision && sceneDecision.allowed === false) {
+        for (const entry of afterSnap.pinnedSessions) {
+          if (entry.phase === "waiting_idle" && entry.deferredReason) {
+            if (
+              recordDeferredOnce(
+                entry.sessionId,
+                entry.waitingSince,
+                entry.deferredReason,
+                evalNow,
+              )
+            ) {
+              deferredRecorded += 1;
+            }
+          }
+        }
+      }
+
       syncPreviewHud(afterSnap, idleMs, sceneDecision, cfg);
       const mutated =
         effects.length > 0 ||
         sceneChanged ||
         displayModeChanged ||
         reconcileResult.reconciled ||
+        newlySummoned > 0 ||
+        deferredRecorded > 0 ||
         didTickMutateSnapshot(beforeSnap, afterSnap);
 
       if (mutated) {
@@ -638,7 +638,11 @@ export function createFocusSummonController(ctx, options = {}) {
         await runEffects(effects);
       } else if (mutated) {
         const afterWork = sm.hasPendingWork(evalNow);
-        if (afterWork.hasWaitingIdle && !work.hasWaitingIdle) {
+        if (
+          (afterWork.hasWaitingIdle && !work.hasWaitingIdle) ||
+          newlySummoned > 0 ||
+          deferredRecorded > 0
+        ) {
           persistence.schedulePersist({ urgent: true });
         }
         broadcastState({ immediate: true });
@@ -686,6 +690,40 @@ export function createFocusSummonController(ctx, options = {}) {
         schedulerTimer.unref();
       }
     }
+  }
+
+  async function runDoctor() {
+    let bridgeStatus = cachedBridgeStatus;
+    try {
+      bridgeStatus = await refreshBridgeStatus(true);
+    } catch {
+      bridgeStatus = cachedBridgeStatus;
+    }
+    const now = nowFn();
+    return buildDoctorReport({
+      platform: runtimePlatform,
+      snapshot: sm.getSnapshot(now),
+      bridge: bridgeStatus,
+      hud: typeof previewHud?.getStatus === "function" ? previewHud.getStatus() : null,
+      health: buildHealth(),
+      persistenceStats: persistence.getStats(),
+      sseStats: getSseStats(),
+      metrics: metrics.getSummary(now),
+      schedulerMode,
+      sceneGuard: lastSceneDecision,
+      now,
+    });
+  }
+
+  async function handleDoctorRequest(req, res) {
+    if (!enforceMethodAndOrigin(req, res, { method: "GET", checkOrigin: false })) return;
+    const report = await runDoctor();
+    sendJson(res, 200, {
+      ok: true,
+      version: stateVersion,
+      report,
+      markdown: formatDoctorMarkdown(report),
+    });
   }
 
   async function handleStateRequest(req, res) {
@@ -770,16 +808,27 @@ export function createFocusSummonController(ctx, options = {}) {
       meta.lastSummary = body.lastSummary.trim();
     }
 
-    const snapBefore = sm.getSnapshot(nowFn());
-    const alreadyPinned = snapBefore.pinnedSessions.some((s) => s.sessionId === sessionId);
+    const reqNow = nowFn();
+    const snapBefore = sm.getSnapshot(reqNow);
+    const beforeEntry = snapBefore.pinnedSessions.find((s) => s.sessionId === sessionId) || null;
+    const alreadyPinned = Boolean(beforeEntry);
 
     let result;
     if (action === "unpin" || (action === "toggle" && alreadyPinned)) {
-      result = sm.unpinSession(sessionId, nowFn());
+      result = sm.unpinSession(sessionId, reqNow);
     } else if (action === "archive") {
-      result = sm.archiveSession(sessionId, nowFn());
+      result = sm.archiveSession(sessionId, reqNow);
+      if (result?.ok !== false && result.removed !== false) {
+        if (beforeEntry?.phase === "summoned" && typeof beforeEntry.summonedAt === "number") {
+          metrics.recordResponse(reqNow - beforeEntry.summonedAt);
+        }
+        metrics.recordArchive(reqNow);
+      }
     } else {
-      result = sm.pinSession(sessionId, meta, nowFn());
+      result = sm.pinSession(sessionId, meta, reqNow);
+      if (result?.ok && !result.alreadyPinned) {
+        metrics.recordPin(reqNow);
+      }
     }
 
     const didChange =
@@ -805,6 +854,7 @@ export function createFocusSummonController(ctx, options = {}) {
       pendingReturn: pendingReturnInfo ? { ...pendingReturnInfo } : null,
       state: sm.getSnapshot(nowFn()),
       bridge: bridgeStatus,
+      metrics: metrics.getSummary(nowFn()),
     });
   }
 
@@ -831,6 +881,24 @@ export function createFocusSummonController(ctx, options = {}) {
     const action = ACTION_ALIAS[rawAction] || rawAction;
     const snap = sm.getSnapshot(nowFn());
     const targetSid = String(bodySessionId || snap.activeSummonedSessionId || "").trim();
+
+    if (action === "resetMetrics") {
+      metrics.reset();
+      recordedDeferredKeys.clear();
+      bumpStateVersion();
+      persistence.flushPersistSync();
+      broadcastState({ immediate: true });
+      const resNow = nowFn();
+      sendJson(res, 200, {
+        ok: true,
+        version: stateVersion,
+        action,
+        metrics: metrics.getSummary(resNow),
+        state: sm.getSnapshot(resNow),
+        bridge: cachedBridgeStatus,
+      });
+      return;
+    }
 
     if (action === "resetBridge") {
       let health = null;
@@ -926,15 +994,38 @@ export function createFocusSummonController(ctx, options = {}) {
       return;
     }
 
+    const actNow = nowFn();
+    const beforeEntry = snap.pinnedSessions.find((s) => s.sessionId === targetSid) || null;
     let result;
     if (action === "summon") {
-      result = sm.summonNow(targetSid, nowFn());
+      result = sm.summonNow(targetSid, actNow);
+      if (result?.ok) {
+        recordSummonsFromSnapshots(snap, sm.getSnapshot(actNow), actNow);
+      }
     } else if (action === "snooze") {
-      result = sm.snoozeSession(targetSid, body.minutes, nowFn());
+      result = sm.snoozeSession(targetSid, body.minutes, actNow);
+      if (result?.ok) {
+        metrics.recordSnooze(
+          { sessionId: targetSid, title: beforeEntry?.title || targetSid },
+          actNow,
+        );
+      }
     } else if (action === "snoozeTomorrow") {
-      result = sm.snoozeUntilTomorrow(targetSid, nowFn());
+      result = sm.snoozeUntilTomorrow(targetSid, actNow);
+      if (result?.ok) {
+        metrics.recordSnooze(
+          { sessionId: targetSid, title: beforeEntry?.title || targetSid },
+          actNow,
+        );
+      }
     } else if (action === "archive") {
-      result = sm.archiveSession(targetSid, nowFn());
+      result = sm.archiveSession(targetSid, actNow);
+      if (result?.ok && result.removed !== false) {
+        if (beforeEntry?.phase === "summoned" && typeof beforeEntry.summonedAt === "number") {
+          metrics.recordResponse(actNow - beforeEntry.summonedAt);
+        }
+        metrics.recordArchive(actNow);
+      }
     } else if (action === "dismiss" || action === "return") {
       if (targetSid && snap.pinnedSessions.some((s) => s.sessionId === targetSid)) {
         result = sm.dismissToSidecar(targetSid, { snooze: Boolean(body.snooze) }, nowFn());
@@ -983,6 +1074,7 @@ export function createFocusSummonController(ctx, options = {}) {
       pendingReturn: pendingReturnInfo ? { ...pendingReturnInfo } : null,
       state: sm.getSnapshot(nowFn()),
       bridge: bridgeStatus,
+      metrics: metrics.getSummary(nowFn()),
     });
   }
 
@@ -1032,6 +1124,7 @@ export function createFocusSummonController(ctx, options = {}) {
       { kind: "exact", path: "/plugins/focus-summon/pin", handler: handlePinRequest },
       { kind: "exact", path: "/plugins/focus-summon/action", handler: handleActionRequest },
       { kind: "exact", path: "/plugins/focus-summon/config", handler: handleConfigRequest },
+      { kind: "exact", path: "/plugins/focus-summon/doctor", handler: handleDoctorRequest },
     ];
 
     const disposers = [];
@@ -1067,6 +1160,14 @@ export function createFocusSummonController(ctx, options = {}) {
 
     const afterSnap = sm.getSnapshot(now);
     const afterEntry = afterSnap.pinnedSessions.find((s) => s.sessionId === sessionId) || null;
+    if (beforeEntry.phase === "summoned" && afterEntry?.phase === "watching") {
+      if (typeof beforeEntry.summonedAt === "number") {
+        metrics.recordResponse(now - beforeEntry.summonedAt);
+      }
+      if (effects.some((e) => e.type === "return_window")) {
+        metrics.recordAutoReturn(now);
+      }
+    }
     const phaseChanged = beforeEntry.phase !== afterEntry?.phase;
     const activeChanged = beforeSnap.activeSummonedSessionId !== afterSnap.activeSummonedSessionId;
     const triggerChanged =
@@ -1171,77 +1272,19 @@ export function createFocusSummonController(ctx, options = {}) {
   }
 
   function registerSlashCommand(targetCtx) {
-    const commands = targetCtx?.get?.("commands") ?? targetCtx?.commands;
-    if (!commands || typeof commands.register !== "function") return null;
-    try {
-      return commands.register({
-        name: "focus",
-        description:
-          "防烂尾·主屏糊脸督办控制（pin / unpin / summon / return / snooze / tomorrow / cancel / status）",
-        handler: async ({ args = "", sessionId = "" } = {}) => {
-          const parts = String(args).trim().split(/\s+/).filter(Boolean);
-          const sub = (parts[0] || "toggle").toLowerCase();
-          const sid = String(sessionId || "").trim();
-
-          if (sub === "status") {
-            const s = sm.getSnapshot(nowFn());
-            const list = s.pinnedSessions
-              .map((item) => `- ${item.title} (${item.phase})`)
-              .join("\n");
-            return `当前已督办 ${s.pinnedCount} 个线程${list ? `：\n${list}` : "。"}`;
-          }
-          if (sub === "cancel") {
-            const cancelled = cancelPendingReturn({ broadcast: false });
-            if (cancelled) {
-              bumpStateVersion();
-              broadcastState({ immediate: true });
-            }
-            return cancelled ? "已取消即将执行的自动退回副屏。" : "当前没有正在倒计时的退回任务。";
-          }
-          if (!sid) {
-            return "未识别当前会话编号，请在会话内执行或点击顶栏「📌 督办」按钮。";
-          }
-          if (sub === "pin" || (sub === "toggle" && !sm.getSnapshot(nowFn()).pinnedSessions.some((x) => x.sessionId === sid))) {
-            const res = sm.pinSession(sid, resolveSessionMeta(ctx, null, sid), nowFn());
-            await commitSlashMutation(res, true);
-            return res.warningMessage
-              ? `已开启督办护航。${res.warningMessage}`
-              : "已为当前线程开启「📌 督办护航」。";
-          }
-          if (sub === "unpin" || sub === "archive" || sub === "toggle") {
-            const res = sm.archiveSession(sid, nowFn());
-            await commitSlashMutation(res, res.removed !== false);
-            return "已取消并归档当前线程的督办护航。";
-          }
-          if (sub === "summon") {
-            const res = sm.summonNow(sid, nowFn());
-            await commitSlashMutation(res, Boolean(res.ok));
-            return res.ok ? "已立即将当前督办线程拉起至主屏。" : "当前线程尚未开启督办护航。";
-          }
-          if (sub === "snooze") {
-            const mins = Number(parts[1]);
-            const res = sm.snoozeSession(sid, Number.isFinite(mins) ? mins : undefined, nowFn());
-            await commitSlashMutation(res, Boolean(res.ok));
-            return res.ok ? "已将当前督办线程设为缓刑并退回副屏。" : "当前线程尚未开启督办护航。";
-          }
-          if (sub === "tomorrow") {
-            const res = sm.snoozeUntilTomorrow(sid, nowFn());
-            await commitSlashMutation(res, Boolean(res.ok));
-            return res.ok
-              ? "已将该线程延至明日上午恢复督办，并退回副屏。"
-              : "当前线程尚未开启督办护航。";
-          }
-          if (sub === "return") {
-            const res = sm.dismissToSidecar(sid, {}, nowFn());
-            await commitSlashMutation(res, Boolean(res.ok));
-            return res.ok ? "已退回副屏继续观察。" : "当前线程尚未开启督办护航。";
-          }
-          return "用法：/focus [pin|unpin|summon|return|snooze 分钟|tomorrow|cancel|status]";
-        },
-      });
-    } catch {
-      return null;
-    }
+    return registerFocusSlashCommand({
+      targetCtx,
+      rootCtx: ctx,
+      sm,
+      metrics,
+      nowFn,
+      runDoctor,
+      cancelPendingReturn,
+      bumpStateVersion,
+      broadcastState,
+      commitSlashMutation,
+      recordSummonsFromSnapshots,
+    });
   }
 
   const activeDisposers = [];
@@ -1344,8 +1387,11 @@ export function createFocusSummonController(ctx, options = {}) {
     handlePinRequest,
     handleActionRequest,
     handleConfigRequest,
+    handleDoctorRequest,
     broadcastState,
     getSseStats,
+    getMetricsSummary: () => metrics.getSummary(nowFn()),
+    runDoctor,
     schedulePersist: (opts) => persistence.schedulePersist(opts),
     flushPersistSync: () => persistence.flushPersistSync(),
     getPersistenceStats: () => persistence.getStats(),

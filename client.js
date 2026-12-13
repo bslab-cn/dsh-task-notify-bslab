@@ -67,6 +67,28 @@ window.__ModuleLoader__.load({
       return `${totalSec} 秒`;
     }
 
+    function formatResponseDuration(ms) {
+      const num = Number(ms);
+      if (ms === null || ms === undefined || !Number.isFinite(num) || num <= 0) {
+        return "--";
+      }
+      if (num < 1000) {
+        return `${Math.round(num)} 毫秒`;
+      }
+      const totalSec = Math.round(num / 1000);
+      if (totalSec < 60) {
+        return `${totalSec} 秒`;
+      }
+      const totalMin = Math.floor(totalSec / 60);
+      const remainSec = totalSec % 60;
+      if (totalMin < 60) {
+        return remainSec > 0 ? `${totalMin} 分 ${remainSec} 秒` : `${totalMin} 分钟`;
+      }
+      const hours = Math.floor(totalMin / 60);
+      const remainMin = totalMin % 60;
+      return remainMin > 0 ? `${hours} 小时 ${remainMin} 分` : `${hours} 小时`;
+    }
+
     function computePollIntervalMs(snapshot) {
       if (!snapshot || !Array.isArray(snapshot.pinnedSessions) || snapshot.pinnedSessions.length === 0) {
         return 5000;
@@ -820,6 +842,61 @@ window.__ModuleLoader__.load({
           font-size: 11px;
           color: var(--dsw-alias-label-secondary, rgba(148, 163, 184, 0.85));
         }
+        .dsh-fs-stats-grid {
+          display: grid;
+          grid-template-columns: repeat(4, minmax(0, 1fr));
+          gap: 8px;
+        }
+        .dsh-fs-stat-card {
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+          padding: 8px 10px;
+          border-radius: 8px;
+          border: 1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.2));
+          background: var(--dsw-alias-bg-layer-2, rgba(148, 163, 184, 0.08));
+        }
+        .dsh-fs-stat-val {
+          font-size: 14px;
+          font-weight: 600;
+          color: var(--dsw-alias-label-primary, inherit);
+        }
+        .dsh-fs-stat-label {
+          font-size: 11px;
+          color: var(--dsw-alias-label-secondary, rgba(148, 163, 184, 0.85));
+        }
+        .dsh-fs-doctor-list {
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+          margin-top: 4px;
+        }
+        .dsh-fs-doctor-item {
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+          padding: 6px 10px;
+          border-radius: 8px;
+          font-size: 12px;
+          border: 1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.22));
+          background: var(--dsw-alias-bg-layer-2, rgba(148, 163, 184, 0.06));
+        }
+        .dsh-fs-doctor-item[data-status="pass"] {
+          border-color: rgba(34, 197, 94, 0.35);
+          background: rgba(34, 197, 94, 0.08);
+        }
+        .dsh-fs-doctor-item[data-status="warn"] {
+          border-color: rgba(245, 158, 11, 0.42);
+          background: rgba(245, 158, 11, 0.08);
+        }
+        .dsh-fs-doctor-item[data-status="fail"] {
+          border-color: rgba(239, 68, 68, 0.48);
+          background: rgba(239, 68, 68, 0.1);
+        }
+        .dsh-fs-doctor-hint {
+          font-size: 11px;
+          color: var(--dsw-alias-label-secondary, rgba(148, 163, 184, 0.9));
+        }
       `;
       document.head.appendChild(style);
     }
@@ -842,6 +919,9 @@ window.__ModuleLoader__.load({
         sceneGuard: null,
         pendingReturn: null,
         health: null,
+        metrics: null,
+        doctorReport: null,
+        doctorLoading: false,
         overviewOpen: false,
         toast: null,
         loading: false,
@@ -1066,6 +1146,7 @@ window.__ModuleLoader__.load({
         const nextPendingReturn =
           data.pendingReturn !== undefined ? data.pendingReturn : state.pendingReturn;
         const nextHealth = data.health !== undefined ? data.health : state.health;
+        const nextMetrics = data.metrics !== undefined ? data.metrics : state.metrics;
         const nextActiveId = nextSnap?.activeSummonedSessionId || null;
 
         if (shouldAutoOpenSummonedSession(prevActiveId, nextActiveId)) {
@@ -1119,6 +1200,7 @@ window.__ModuleLoader__.load({
           sceneGuard: nextSceneGuard,
           pendingReturn: nextPendingReturn,
           health: nextHealth,
+          metrics: nextMetrics,
           lastVersion,
         };
         syncTitleBlink();
@@ -1269,6 +1351,9 @@ window.__ModuleLoader__.load({
             body: JSON.stringify(payload),
           });
           applyPayload(data);
+          if (payload.action === "resetMetrics" || payload.action === "reset-metrics") {
+            showToast("已清空本地防烂尾复盘统计");
+          }
           if (payload.action === "resetBridge") {
             showToast(
               data?.health?.bridge?.circuitState === "open"
@@ -1290,6 +1375,27 @@ window.__ModuleLoader__.load({
           return data;
         } catch (err) {
           showToast(`督办动作执行失败：${err?.message || "请重试"}`);
+          return null;
+        }
+      }
+
+      async function fetchDoctor() {
+        if (disposed) return null;
+        state = { ...state, doctorLoading: true };
+        notify();
+        try {
+          const data = await requestJson("/plugins/focus-summon/doctor", { method: "GET" });
+          state = {
+            ...state,
+            doctorLoading: false,
+            doctorReport: data?.report || null,
+          };
+          notify();
+          return data;
+        } catch (err) {
+          state = { ...state, doctorLoading: false };
+          notify();
+          showToast(`运行健康体检失败：${err?.message || "请重试"}`);
           return null;
         }
       }
@@ -1381,6 +1487,7 @@ window.__ModuleLoader__.load({
         getState: () => state,
         subscribe,
         refresh,
+        fetchDoctor,
         postPin,
         postAction,
         postConfig,
@@ -1917,12 +2024,12 @@ window.__ModuleLoader__.load({
             ? notifCtor.permission
             : "unsupported",
         );
+        const bridge = snap.bridge || {};
         const fallbackModeActive = shouldUseFallbackAlerts({
           bridge,
           health: snap.health,
           config: cfg,
         });
-        const bridge = snap.bridge || {};
         const displayModeText =
           bridge.supported === false
             ? "非 macOS（纯前端提示模式）"
@@ -2412,6 +2519,120 @@ window.__ModuleLoader__.load({
                 ),
               ),
             ),
+            h("div", { className: "dsh-fs-section-title" }, "📊 防烂尾复盘与体检"),
+            (() => {
+              const m = snap.metrics || null;
+              const t = m?.totals || {};
+              const ratePct = Math.round((Number(m?.archiveRate) || 0) * 100);
+              const report = snap.doctorReport || null;
+              const overallBadge =
+                report?.overallStatus === "healthy"
+                  ? "🟢 状态健康"
+                  : report?.overallStatus === "degraded"
+                    ? "🟡 降级运行"
+                    : report?.overallStatus === "unhealthy"
+                      ? "🔴 存在异常"
+                      : "";
+
+              return h(
+                "div",
+                { className: "dsh-fs-settings-grid" },
+                h(
+                  "div",
+                  { className: "dsh-fs-stats-grid" },
+                  h(
+                    "div",
+                    { className: "dsh-fs-stat-card" },
+                    h("div", { className: "dsh-fs-stat-val" }, String(t.summoned ?? 0)),
+                    h("div", { className: "dsh-fs-stat-label" }, "主屏呈报"),
+                  ),
+                  h(
+                    "div",
+                    { className: "dsh-fs-stat-card" },
+                    h(
+                      "div",
+                      { className: "dsh-fs-stat-val" },
+                      `${t.archived ?? 0}（${ratePct}%）`,
+                    ),
+                    h("div", { className: "dsh-fs-stat-label" }, "收尾归档"),
+                  ),
+                  h(
+                    "div",
+                    { className: "dsh-fs-stat-card" },
+                    h("div", { className: "dsh-fs-stat-val" }, String(t.deferredByScene ?? 0)),
+                    h("div", { className: "dsh-fs-stat-label" }, "防社死拦截"),
+                  ),
+                  h(
+                    "div",
+                    { className: "dsh-fs-stat-card" },
+                    h(
+                      "div",
+                      { className: "dsh-fs-stat-val" },
+                      formatResponseDuration(m?.medianResponseMs),
+                    ),
+                    h("div", { className: "dsh-fs-stat-label" }, "中位响应耗时"),
+                  ),
+                ),
+                h(
+                  "div",
+                  { className: "dsh-fs-row" },
+                  h(
+                    "span",
+                    { className: "dsh-fs-shortcut-hint" },
+                    report
+                      ? `${overallBadge} · 通过 ${report.summaryCounts?.pass ?? 0} / 提醒 ${report.summaryCounts?.warn ?? 0} / 异常 ${report.summaryCounts?.fail ?? 0}`
+                      : "纯本地统计，零云端上报；也可用 /focus stats 或 /focus doctor",
+                  ),
+                  h(
+                    "div",
+                    { className: "dsh-fs-actions" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-btn dsh-fs-btn-primary",
+                        disabled: Boolean(snap.doctorLoading),
+                        onClick: () => void store.fetchDoctor(),
+                      },
+                      snap.doctorLoading ? "🩺 体检中..." : "🩺 一键体检",
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-btn",
+                        onClick: () => void store.postAction({ action: "resetMetrics" }),
+                      },
+                      "清空统计",
+                    ),
+                  ),
+                ),
+                report && Array.isArray(report.checks)
+                  ? h(
+                      "div",
+                      { className: "dsh-fs-doctor-list" },
+                      report.checks.map((chk) =>
+                        h(
+                          "div",
+                          {
+                            key: chk.id,
+                            className: "dsh-fs-doctor-item",
+                            "data-status": chk.status,
+                          },
+                          h(
+                            "div",
+                            null,
+                            `${chk.status === "pass" ? "✅" : chk.status === "warn" ? "⚠️" : "❌"} ${chk.name}：${chk.summary}`,
+                          ),
+                          chk.fixHint
+                            ? h("div", { className: "dsh-fs-doctor-hint" }, `建议：${chk.fixHint}`)
+                            : null,
+                        ),
+                      ),
+                    )
+                  : null,
+              );
+            })(),
           ),
         );
       }
@@ -2531,6 +2752,7 @@ window.__ModuleLoader__.load({
     exports.formatPhaseBadge = formatPhaseBadge;
     exports.formatTriggerLabel = formatTriggerLabel;
     exports.formatCountdownText = formatCountdownText;
+    exports.formatResponseDuration = formatResponseDuration;
     exports.computePollIntervalMs = computePollIntervalMs;
     exports.shouldAutoOpenSummonedSession = shouldAutoOpenSummonedSession;
     exports.shouldApplyVersion = shouldApplyVersion;
