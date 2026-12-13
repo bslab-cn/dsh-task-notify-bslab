@@ -88,6 +88,24 @@ window.__ModuleLoader__.load({
       return nextActiveId !== prevActiveId;
     }
 
+    function isPositiveInteger(value) {
+      return typeof value === "number" && Number.isInteger(value) && value > 0;
+    }
+
+    function shouldApplyVersion(currentVersion, incomingVersion) {
+      if (isPositiveInteger(currentVersion) && isPositiveInteger(incomingVersion)) {
+        return incomingVersion >= currentVersion;
+      }
+      return true;
+    }
+
+    function computeReconnectDelayMs(attempt, baseMs = 1000, maxMs = 15000) {
+      const safeAttempt = Number.isFinite(Number(attempt)) ? Math.max(0, Number(attempt)) : 0;
+      const safeBase = Number.isFinite(Number(baseMs)) && Number(baseMs) > 0 ? Number(baseMs) : 1000;
+      const safeMax = Number.isFinite(Number(maxMs)) && Number(maxMs) > 0 ? Number(maxMs) : 15000;
+      return Math.min(safeMax, safeBase * (2 ** safeAttempt));
+    }
+
     // =========================================================================
     // 原生样式注入
     // =========================================================================
@@ -353,18 +371,54 @@ window.__ModuleLoader__.load({
     // 客户端共享状态与通信控制器
     // =========================================================================
 
-    function createClientStore(ctx) {
+    function createClientStore(ctx, options = {}) {
       let state = {
         snapshot: null,
         bridge: null,
         toast: null,
         loading: false,
+        transport: "idle", // "sse" | "polling" | "idle"
+        lastVersion: null,
       };
       let prevActiveId = null;
+      let lastVersion = null;
       let pollTimer = null;
+      let reconnectTimer = null;
+      let reconnectAttempt = 0;
+      let eventSource = null;
+      let sseStateListener = null;
       let toastTimer = null;
       let disposed = false;
       const listeners = new Set();
+
+      const fetchImpl =
+        typeof options?.fetch === "function"
+          ? options.fetch
+          : typeof ctx?.fetch === "function"
+            ? ctx.fetch
+            : typeof fetch === "function"
+              ? fetch
+              : null;
+
+      function resolveEventSourceCtor() {
+        if (typeof options?.EventSource === "function") return options.EventSource;
+        if (typeof ctx?.EventSource === "function") return ctx.EventSource;
+        if (typeof ctx?.get === "function") {
+          try {
+            const fromCtx = ctx.get("EventSource");
+            if (typeof fromCtx === "function") return fromCtx;
+          } catch {
+            // 忽略未注册的 EventSource 服务
+          }
+        }
+        if (typeof window !== "undefined" && typeof window.EventSource === "function") {
+          return window.EventSource;
+        }
+        if (typeof globalThis !== "undefined" && typeof globalThis.EventSource === "function") {
+          return globalThis.EventSource;
+        }
+        return null;
+      }
 
       function notify() {
         for (const fn of listeners) {
@@ -373,6 +427,53 @@ window.__ModuleLoader__.load({
           } catch {
             // 忽略单组件通知异常
           }
+        }
+      }
+
+      function setTransport(nextTransport) {
+        if (state.transport === nextTransport) return;
+        state = { ...state, transport: nextTransport };
+        notify();
+      }
+
+      function clearPollTimer() {
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+      }
+
+      function clearReconnectTimer() {
+        if (reconnectTimer !== null) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+      }
+
+      function closeEventSource() {
+        if (!eventSource) return;
+        const es = eventSource;
+        eventSource = null;
+        try {
+          if (sseStateListener && typeof es.removeEventListener === "function") {
+            es.removeEventListener("state", sseStateListener);
+          }
+        } catch {
+          // 忽略事件移除异常
+        }
+        sseStateListener = null;
+        try {
+          es.onopen = null;
+          es.onerror = null;
+        } catch {
+          // 忽略属性清理异常
+        }
+        try {
+          if (typeof es.close === "function") {
+            es.close();
+          }
+        } catch {
+          // 忽略关闭连接异常
         }
       }
 
@@ -389,14 +490,22 @@ window.__ModuleLoader__.load({
       }
 
       function applyPayload(data) {
-        if (!data || typeof data !== "object") return;
+        if (!data || typeof data !== "object") return false;
+        const incomingVersion = data.version;
+        if (!shouldApplyVersion(lastVersion, incomingVersion)) {
+          return false;
+        }
+        if (isPositiveInteger(incomingVersion)) {
+          lastVersion = incomingVersion;
+        }
+
         const nextSnap = data.state || state.snapshot;
         const nextBridge = data.bridge !== undefined ? data.bridge : state.bridge;
         const nextActiveId = nextSnap?.activeSummonedSessionId || null;
 
         if (shouldAutoOpenSummonedSession(prevActiveId, nextActiveId)) {
           try {
-            ctx.get?.("uiWorkspace")?.openSession?.(nextActiveId);
+            ctx?.get?.("uiWorkspace")?.openSession?.(nextActiveId);
           } catch {
             // 安全防御，避免宿主接口变化影响插件
           }
@@ -406,18 +515,23 @@ window.__ModuleLoader__.load({
           ...state,
           snapshot: nextSnap,
           bridge: nextBridge,
+          lastVersion,
         };
         notify();
+        return true;
       }
 
-      async function requestJson(url, options = {}) {
-        const res = await fetch(url, {
+      async function requestJson(url, reqOptions = {}) {
+        if (!fetchImpl) {
+          throw new Error("fetch_unavailable");
+        }
+        const res = await fetchImpl(url, {
           credentials: "same-origin",
           cache: "no-store",
           headers: {
             "Content-Type": "application/json",
           },
-          ...options,
+          ...reqOptions,
         });
         if (!res.ok) {
           throw new Error(`HTTP ${res.status}`);
@@ -436,21 +550,83 @@ window.__ModuleLoader__.load({
         } catch {
           // 轮询出错静默忽略，待下次恢复
         } finally {
-          scheduleNextPoll();
+          if (!disposed && state.transport !== "sse") {
+            scheduleNextPoll();
+          }
         }
       }
 
       function scheduleNextPoll() {
-        if (disposed) return;
-        if (pollTimer) {
-          clearTimeout(pollTimer);
-          pollTimer = null;
-        }
-        if (listeners.size === 0) return;
+        if (disposed || listeners.size === 0 || state.transport === "sse") return;
+        clearPollTimer();
         const interval = computePollIntervalMs(state.snapshot);
         pollTimer = setTimeout(() => {
+          pollTimer = null;
           void refresh(false);
         }, interval);
+      }
+
+      function scheduleReconnect() {
+        if (disposed || listeners.size === 0) return;
+        if (reconnectTimer !== null) return;
+        const delay = computeReconnectDelayMs(reconnectAttempt);
+        reconnectAttempt += 1;
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          if (!disposed && listeners.size > 0) {
+            connectSse();
+          }
+        }, delay);
+      }
+
+      function connectSse() {
+        if (disposed || listeners.size === 0) return;
+        const EventSourceCtor = resolveEventSourceCtor();
+        if (!EventSourceCtor) {
+          setTransport("polling");
+          void refresh(false);
+          return;
+        }
+
+        clearReconnectTimer();
+        closeEventSource();
+
+        const es = new EventSourceCtor("/plugins/focus-summon/events", {
+          withCredentials: true,
+        });
+        eventSource = es;
+
+        sseStateListener = (evt) => {
+          if (disposed || eventSource !== es) return;
+          try {
+            const raw = typeof evt?.data === "string" ? evt.data : "";
+            if (!raw) return;
+            const parsed = JSON.parse(raw);
+            applyPayload(parsed);
+          } catch {
+            // 忽略非法 JSON 事件帧
+          }
+        };
+
+        if (typeof es.addEventListener === "function") {
+          es.addEventListener("state", sseStateListener);
+        }
+
+        es.onopen = () => {
+          if (disposed || eventSource !== es) return;
+          reconnectAttempt = 0;
+          clearReconnectTimer();
+          clearPollTimer();
+          setTransport("sse");
+        };
+
+        es.onerror = () => {
+          if (disposed || eventSource !== es) return;
+          closeEventSource();
+          setTransport("polling");
+          scheduleNextPoll();
+          scheduleReconnect();
+        };
       }
 
       async function postPin(payload) {
@@ -510,15 +686,23 @@ window.__ModuleLoader__.load({
       }
 
       function subscribe(fn) {
+        if (disposed) return () => {};
         listeners.add(fn);
         if (listeners.size === 1) {
-          void refresh(false);
+          if (resolveEventSourceCtor()) {
+            connectSse();
+          } else {
+            setTransport("polling");
+            void refresh(false);
+          }
         }
         return () => {
           listeners.delete(fn);
-          if (listeners.size === 0 && pollTimer) {
-            clearTimeout(pollTimer);
-            pollTimer = null;
+          if (listeners.size === 0) {
+            clearPollTimer();
+            clearReconnectTimer();
+            closeEventSource();
+            setTransport("idle");
           }
         };
       }
@@ -529,13 +713,17 @@ window.__ModuleLoader__.load({
       function attachWindowWakeListeners() {
         if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
           focusListener = () => {
-            if (!disposed) void refresh(false);
+            if (!disposed && listeners.size > 0 && state.transport !== "sse") {
+              void refresh(false);
+            }
           };
           window.addEventListener("focus", focusListener);
         }
         if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
           visibilityListener = () => {
-            if (!disposed && !document.hidden) void refresh(false);
+            if (!disposed && listeners.size > 0 && !document.hidden && state.transport !== "sse") {
+              void refresh(false);
+            }
           };
           document.addEventListener("visibilitychange", visibilityListener);
         }
@@ -545,8 +733,13 @@ window.__ModuleLoader__.load({
 
       function dispose() {
         disposed = true;
-        if (pollTimer) clearTimeout(pollTimer);
-        if (toastTimer) clearTimeout(toastTimer);
+        clearPollTimer();
+        clearReconnectTimer();
+        closeEventSource();
+        if (toastTimer) {
+          clearTimeout(toastTimer);
+          toastTimer = null;
+        }
         if (focusListener && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
           window.removeEventListener("focus", focusListener);
         }
@@ -554,6 +747,7 @@ window.__ModuleLoader__.load({
           document.removeEventListener("visibilitychange", visibilityListener);
         }
         listeners.clear();
+        state = { ...state, transport: "idle" };
       }
 
       return {
@@ -813,6 +1007,13 @@ window.__ModuleLoader__.load({
               ? "未授权 ⚠️（需开启辅助功能权限）"
               : "未知";
 
+        const transportText =
+          snap.transport === "sse"
+            ? "实时推送（SSE）"
+            : snap.transport === "polling"
+              ? "兜底轮询"
+              : "待机";
+
         return h(
           "div",
           { className: "dsh-fs-settings-card" },
@@ -936,6 +1137,12 @@ window.__ModuleLoader__.load({
             h(
               "div",
               { className: "dsh-fs-row" },
+              h("span", null, `通道：${transportText}`),
+              snap.lastVersion ? h("span", null, `状态版本：v${snap.lastVersion}`) : null,
+            ),
+            h(
+              "div",
+              { className: "dsh-fs-row" },
               h("span", null, "实时物理验证"),
               h(
                 "div",
@@ -1043,11 +1250,14 @@ window.__ModuleLoader__.load({
     exports.name = name;
     exports.inject = inject;
     exports.apply = apply;
+    exports.createClientStore = createClientStore;
     exports.formatPhaseBadge = formatPhaseBadge;
     exports.formatTriggerLabel = formatTriggerLabel;
     exports.formatCountdownText = formatCountdownText;
     exports.computePollIntervalMs = computePollIntervalMs;
     exports.shouldAutoOpenSummonedSession = shouldAutoOpenSummonedSession;
+    exports.shouldApplyVersion = shouldApplyVersion;
+    exports.computeReconnectDelayMs = computeReconnectDelayMs;
 
     return module.exports;
   },

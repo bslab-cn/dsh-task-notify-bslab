@@ -198,6 +198,15 @@ export function createFocusSummonController(ctx, options = {}) {
   const urgentPersistDelayMs = Number.isFinite(Number(options.urgentPersistDelayMs))
     ? Math.max(0, Number(options.urgentPersistDelayMs))
     : 50;
+  const maxSseClients = Number.isFinite(Number(options.maxSseClients))
+    ? Math.max(1, Math.floor(Number(options.maxSseClients)))
+    : 20;
+  const sseThrottleMs = Number.isFinite(Number(options.sseThrottleMs))
+    ? Math.max(0, Number(options.sseThrottleMs))
+    : 200;
+  const sseHeartbeatMs = Number.isFinite(Number(options.sseHeartbeatMs))
+    ? Math.max(10, Number(options.sseHeartbeatMs))
+    : 25_000;
 
   let userConfig = {};
   const persistedSnapshot = readPersistedSnapshot(stateFile);
@@ -222,6 +231,13 @@ export function createFocusSummonController(ctx, options = {}) {
   let pendingReturnTimer = null;
   let cachedBridgeStatus = null;
   let cachedBridgeAt = 0;
+
+  // 实时事件流（SSE）与单调版本号状态
+  let stateVersion = 1;
+  const sseClients = new Set();
+  let totalBroadcasts = 0;
+  let heartbeatTimer = null;
+  let broadcastTimer = null;
 
   // 分级防抖持久化状态
   let lastPersistedSerialized = null;
@@ -351,6 +367,175 @@ export function createFocusSummonController(ctx, options = {}) {
     }
   }
 
+  function bumpStateVersion() {
+    stateVersion += 1;
+    return stateVersion;
+  }
+
+  function buildStateEnvelope(bridgeStatus = cachedBridgeStatus) {
+    const now = nowFn();
+    return {
+      ok: true,
+      version: stateVersion,
+      state: sm.getSnapshot(now),
+      bridge: bridgeStatus,
+      pendingWork: sm.hasPendingWork(now),
+    };
+  }
+
+  function formatSseEvent(eventName, payload, id) {
+    const lines = [];
+    if (id !== undefined && id !== null) {
+      lines.push(`id: ${id}`);
+    }
+    if (eventName) {
+      lines.push(`event: ${eventName}`);
+    }
+    lines.push(`data: ${JSON.stringify(payload)}`);
+    return `${lines.join("\n")}\n\n`;
+  }
+
+  function detachSseClientListeners(client) {
+    if (!client || !client.onClose) return;
+    const { req, res, onClose } = client;
+    if (typeof req?.off === "function") req.off("close", onClose);
+    else if (typeof req?.removeListener === "function") req.removeListener("close", onClose);
+    if (typeof res?.off === "function") res.off("close", onClose);
+    else if (typeof res?.removeListener === "function") res.removeListener("close", onClose);
+    if (typeof res?.off === "function") res.off("error", onClose);
+    else if (typeof res?.removeListener === "function") res.removeListener("error", onClose);
+    client.onClose = null;
+  }
+
+  function syncHeartbeatTimer() {
+    if (disposed || sseClients.size === 0) {
+      if (heartbeatTimer !== null) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      return;
+    }
+    if (heartbeatTimer !== null) return;
+    heartbeatTimer = setInterval(() => {
+      if (disposed || sseClients.size === 0) {
+        syncHeartbeatTimer();
+        return;
+      }
+      for (const client of [...sseClients]) {
+        try {
+          if (!client?.res || client.res.destroyed || client.res.writableEnded) {
+            removeSseClient(client);
+            continue;
+          }
+          client.res.write(": keepalive\n\n");
+        } catch {
+          removeSseClient(client);
+        }
+      }
+    }, sseHeartbeatMs);
+    if (typeof heartbeatTimer.unref === "function") {
+      heartbeatTimer.unref();
+    }
+  }
+
+  function removeSseClient(client, { endResponse = false } = {}) {
+    if (!client) return;
+    sseClients.delete(client);
+    detachSseClientListeners(client);
+    if (endResponse && client.res && !client.res.writableEnded && !client.res.destroyed) {
+      try {
+        client.res.end();
+      } catch {
+        // 忽略结束响应异常
+      }
+    }
+    syncHeartbeatTimer();
+  }
+
+  function flushBroadcast() {
+    if (disposed || sseClients.size === 0) return 0;
+    const payload = buildStateEnvelope(cachedBridgeStatus);
+    const frame = formatSseEvent("state", payload, payload.version);
+    let delivered = 0;
+    for (const client of [...sseClients]) {
+      try {
+        if (!client?.res || client.res.destroyed || client.res.writableEnded) {
+          removeSseClient(client);
+          continue;
+        }
+        client.res.write(frame);
+        delivered += 1;
+      } catch {
+        removeSseClient(client);
+      }
+    }
+    if (delivered > 0) {
+      totalBroadcasts += 1;
+    }
+    return delivered;
+  }
+
+  function broadcastState({ immediate = false } = {}) {
+    if (disposed) return false;
+    if (sseClients.size === 0) {
+      if (broadcastTimer !== null) {
+        clearTimeout(broadcastTimer);
+        broadcastTimer = null;
+      }
+      return false;
+    }
+    if (immediate || sseThrottleMs === 0) {
+      if (broadcastTimer !== null) {
+        clearTimeout(broadcastTimer);
+        broadcastTimer = null;
+      }
+      return flushBroadcast() > 0;
+    }
+    if (broadcastTimer !== null) {
+      return true;
+    }
+    broadcastTimer = setTimeout(() => {
+      broadcastTimer = null;
+      if (!disposed) {
+        flushBroadcast();
+      }
+    }, sseThrottleMs);
+    if (typeof broadcastTimer.unref === "function") {
+      broadcastTimer.unref();
+    }
+    return true;
+  }
+
+  function getSseStats() {
+    return {
+      activeClients: sseClients.size,
+      totalBroadcasts,
+      version: stateVersion,
+    };
+  }
+
+  function didTickMutateSnapshot(beforeSnap, afterSnap) {
+    if (beforeSnap.activeSummonedSessionId !== afterSnap.activeSummonedSessionId) return true;
+    if (beforeSnap.summonQueue.length !== afterSnap.summonQueue.length) return true;
+    for (let i = 0; i < beforeSnap.summonQueue.length; i += 1) {
+      if (beforeSnap.summonQueue[i] !== afterSnap.summonQueue[i]) return true;
+    }
+    if (beforeSnap.pinnedSessions.length !== afterSnap.pinnedSessions.length) return true;
+    for (let i = 0; i < beforeSnap.pinnedSessions.length; i += 1) {
+      const a = beforeSnap.pinnedSessions[i];
+      const b = afterSnap.pinnedSessions[i];
+      if (
+        a.sessionId !== b.sessionId ||
+        a.phase !== b.phase ||
+        Boolean(a.previewActive) !== Boolean(b.previewActive) ||
+        a.triggerReason !== b.triggerReason
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async function refreshBridgeStatus(force = false) {
     const now = nowFn();
     if (!force && cachedBridgeStatus && now - cachedBridgeAt < BRIDGE_STATUS_TTL_MS) {
@@ -442,7 +627,9 @@ export function createFocusSummonController(ctx, options = {}) {
         return;
       }
 
-      const work = sm.hasPendingWork(nowFn());
+      const tickNow = nowFn();
+      const beforeSnap = sm.getSnapshot(tickNow);
+      const work = sm.hasPendingWork(tickNow);
       let idleMs = cfg.idleGuardMs;
 
       if (work.hasWaitingIdle && cfg.enableNativeBridge) {
@@ -452,16 +639,25 @@ export function createFocusSummonController(ctx, options = {}) {
         }
       }
 
-      const effects = sm.evaluateTick({ idleMs, now: nowFn() });
+      const evalNow = nowFn();
+      const effects = sm.evaluateTick({ idleMs, now: evalNow });
+      const afterSnap = sm.getSnapshot(evalNow);
+      const mutated = effects.length > 0 || didTickMutateSnapshot(beforeSnap, afterSnap);
+
+      if (mutated) {
+        bumpStateVersion();
+      }
       if (effects.length > 0) {
         schedulePersist({ urgent: true });
+        broadcastState({ immediate: true });
         await runEffects(effects);
-      } else if (work.hasSnoozed) {
+      } else if (mutated) {
         // 如果刚刚有 snooze 到期转为 waiting_idle，及时落盘并切换到高频检查
-        const afterWork = sm.hasPendingWork(nowFn());
+        const afterWork = sm.hasPendingWork(evalNow);
         if (afterWork.hasWaitingIdle && !work.hasWaitingIdle) {
           schedulePersist({ urgent: true });
         }
+        broadcastState({ immediate: true });
       }
       syncScheduler();
     } finally {
@@ -509,12 +705,82 @@ export function createFocusSummonController(ctx, options = {}) {
     const params = parseQueryParams(req.url);
     const force = params.get("force") === "1" || params.get("force") === "true";
     const bridgeStatus = await refreshBridgeStatus(force);
-    sendJson(res, 200, {
-      ok: true,
-      state: sm.getSnapshot(nowFn()),
-      bridge: bridgeStatus,
-      pendingWork: sm.hasPendingWork(nowFn()),
+    sendJson(res, 200, buildStateEnvelope(bridgeStatus));
+  }
+
+  async function handleEventsRequest(req, res) {
+    if (disposed) {
+      sendJson(res, 503, { ok: false, version: stateVersion, error: "service_disposed" });
+      return;
+    }
+
+    let closedBeforeReady = false;
+    const markClosedBeforeReady = () => {
+      closedBeforeReady = true;
+    };
+    if (typeof req?.on === "function") req.on("close", markClosedBeforeReady);
+    if (typeof res?.on === "function") res.on("close", markClosedBeforeReady);
+
+    if (!cachedBridgeStatus) {
+      try {
+        await refreshBridgeStatus(false);
+      } catch {
+        // 桥接探测失败时不阻塞实时事件流
+      }
+    }
+
+    if (typeof req?.off === "function") req.off("close", markClosedBeforeReady);
+    else if (typeof req?.removeListener === "function") req.removeListener("close", markClosedBeforeReady);
+    if (typeof res?.off === "function") res.off("close", markClosedBeforeReady);
+    else if (typeof res?.removeListener === "function") res.removeListener("close", markClosedBeforeReady);
+
+    if (disposed || closedBeforeReady || req?.destroyed || res?.destroyed || res?.writableEnded) {
+      if (!res?.headersSent && !res?.writableEnded && !res?.destroyed) {
+        res.writeHead(503, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+        res.end("service unavailable");
+      }
+      return;
+    }
+
+    while (sseClients.size >= maxSseClients) {
+      const oldest = sseClients.values().next().value;
+      if (!oldest) break;
+      removeSseClient(oldest, { endResponse: true });
+    }
+
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no",
     });
+    if (typeof res.flushHeaders === "function") {
+      res.flushHeaders();
+    }
+
+    const client = { req, res, onClose: null };
+    const onClose = () => {
+      removeSseClient(client);
+    };
+    client.onClose = onClose;
+    if (typeof req?.on === "function") req.on("close", onClose);
+    if (typeof res?.on === "function") {
+      res.on("close", onClose);
+      res.on("error", onClose);
+    }
+    sseClients.add(client);
+    syncHeartbeatTimer();
+
+    const initialPayload = buildStateEnvelope(cachedBridgeStatus);
+    const initialFrame = formatSseEvent("state", initialPayload, initialPayload.version);
+    try {
+      res.write(initialFrame);
+    } catch {
+      removeSseClient(client);
+    }
   }
 
   async function handlePinRequest(req, res) {
@@ -555,16 +821,28 @@ export function createFocusSummonController(ctx, options = {}) {
       result = sm.pinSession(sessionId, meta, nowFn());
     }
 
+    const didChange =
+      result?.ok !== false &&
+      (action === "unpin" || action === "archive" ? result.removed !== false : true);
+    if (didChange) {
+      bumpStateVersion();
+    }
+
     flushPersistSync();
     const effectResults = await runEffects(result.effects || []);
     syncScheduler();
+    const bridgeStatus = await refreshBridgeStatus(false);
+    if (didChange) {
+      broadcastState({ immediate: true });
+    }
 
     sendJson(res, 200, {
       ok: result.ok !== false,
+      version: stateVersion,
       result,
       effectResults,
       state: sm.getSnapshot(nowFn()),
-      bridge: await refreshBridgeStatus(false),
+      bridge: bridgeStatus,
     });
   }
 
@@ -594,8 +872,11 @@ export function createFocusSummonController(ctx, options = {}) {
     if (action === "requestAccessibility") {
       const axRes = await bridge.requestAccessibility({ prompt: true });
       const bridgeStatus = await refreshBridgeStatus(true);
+      bumpStateVersion();
+      broadcastState({ immediate: true });
       sendJson(res, 200, {
         ok: true,
+        version: stateVersion,
         action,
         axRes,
         bridge: bridgeStatus,
@@ -606,8 +887,11 @@ export function createFocusSummonController(ctx, options = {}) {
 
     if (action === "testSummon") {
       const bridgeRes = await executeSummonWindow();
+      bumpStateVersion();
+      broadcastState({ immediate: true });
       sendJson(res, 200, {
         ok: Boolean(bridgeRes?.ok),
+        version: stateVersion,
         action,
         bridgeRes,
         bridge: cachedBridgeStatus,
@@ -618,8 +902,11 @@ export function createFocusSummonController(ctx, options = {}) {
 
     if (action === "testReturn") {
       const bridgeRes = await executeReturnWindow();
+      bumpStateVersion();
+      broadcastState({ immediate: true });
       sendJson(res, 200, {
         ok: Boolean(bridgeRes?.ok),
+        version: stateVersion,
         action,
         bridgeRes,
         bridge: cachedBridgeStatus,
@@ -640,8 +927,11 @@ export function createFocusSummonController(ctx, options = {}) {
         result = sm.dismissToSidecar(targetSid, { snooze: Boolean(body.snooze) }, nowFn());
       } else {
         const bridgeRes = await executeReturnWindow();
+        bumpStateVersion();
+        broadcastState({ immediate: true });
         sendJson(res, 200, {
           ok: true,
+          version: stateVersion,
           action,
           bridgeRes,
           bridge: cachedBridgeStatus,
@@ -650,30 +940,35 @@ export function createFocusSummonController(ctx, options = {}) {
         return;
       }
     } else {
-      sendJson(res, 400, { ok: false, error: "unknown_action" });
+      sendJson(res, 400, { ok: false, version: stateVersion, error: "unknown_action" });
       return;
     }
 
     if (!result?.ok) {
       sendJson(res, 404, {
         ok: false,
+        version: stateVersion,
         error: "session_not_pinned",
         state: sm.getSnapshot(nowFn()),
       });
       return;
     }
 
+    bumpStateVersion();
     flushPersistSync();
     const effectResults = await runEffects(result.effects || []);
     syncScheduler();
+    const bridgeStatus = await refreshBridgeStatus(false);
+    broadcastState({ immediate: true });
 
     sendJson(res, 200, {
       ok: true,
+      version: stateVersion,
       action,
       result,
       effectResults,
       state: sm.getSnapshot(nowFn()),
-      bridge: await refreshBridgeStatus(false),
+      bridge: bridgeStatus,
     });
   }
 
@@ -694,10 +989,18 @@ export function createFocusSummonController(ctx, options = {}) {
     for (const key of Object.keys(patch)) {
       userConfig[key] = updated[key];
     }
+    const hasPatch = Object.keys(patch).length > 0;
+    if (hasPatch) {
+      bumpStateVersion();
+    }
     flushPersistSync();
     syncScheduler();
+    if (hasPatch) {
+      broadcastState({ immediate: true });
+    }
     sendJson(res, 200, {
       ok: true,
+      version: stateVersion,
       config: updated,
       state: sm.getSnapshot(nowFn()),
     });
@@ -712,6 +1015,7 @@ export function createFocusSummonController(ctx, options = {}) {
 
     const routes = [
       { kind: "exact", path: "/plugins/focus-summon/state", handler: handleStateRequest },
+      { kind: "exact", path: "/plugins/focus-summon/events", handler: handleEventsRequest },
       { kind: "exact", path: "/plugins/focus-summon/pin", handler: handlePinRequest },
       { kind: "exact", path: "/plugins/focus-summon/action", handler: handleActionRequest },
       { kind: "exact", path: "/plugins/focus-summon/config", handler: handleConfigRequest },
@@ -723,7 +1027,7 @@ export function createFocusSummonController(ctx, options = {}) {
         kind: r.kind,
         path: r.path,
         handler: guardDshRouteHandler(connection, (req, res) => {
-          void r.handler(req, res).catch((err) => {
+          void Promise.resolve(r.handler(req, res)).catch((err) => {
             if (!res.headersSent) {
               sendJson(res, 500, {
                 ok: false,
@@ -741,21 +1045,37 @@ export function createFocusSummonController(ctx, options = {}) {
 
   function dispatchSessionEvent(sessionId, event, meta) {
     const now = nowFn();
-    const prevPhase = sm.getSessionPhase ? sm.getSessionPhase(sessionId) : null;
+    const beforeSnap = sm.getSnapshot(now);
+    const beforeEntry = beforeSnap.pinnedSessions.find((s) => s.sessionId === sessionId) || null;
     const effects = sm.handleSessionEvent(sessionId, event, meta, now);
-    if (!prevPhase) {
+    if (!beforeEntry) {
       return;
     }
 
-    const nextPhase = sm.getSessionPhase ? sm.getSessionPhase(sessionId) : null;
-    const phaseChanged = nextPhase !== prevPhase;
+    const afterSnap = sm.getSnapshot(now);
+    const afterEntry = afterSnap.pinnedSessions.find((s) => s.sessionId === sessionId) || null;
+    const phaseChanged = beforeEntry.phase !== afterEntry?.phase;
+    const activeChanged = beforeSnap.activeSummonedSessionId !== afterSnap.activeSummonedSessionId;
+    const triggerChanged =
+      beforeEntry.triggerReason !== afterEntry?.triggerReason ||
+      beforeEntry.triggerDetail !== afterEntry?.triggerDetail ||
+      beforeEntry.blockingKind !== afterEntry?.blockingKind ||
+      Boolean(beforeEntry.previewActive) !== Boolean(afterEntry?.previewActive);
+    const summaryOrMetaChanged =
+      beforeEntry.lastSummary !== afterEntry?.lastSummary ||
+      beforeEntry.title !== afterEntry?.title ||
+      beforeEntry.cwd !== afterEntry?.cwd;
+
+    const hasMeaningfulChange =
+      effects.length > 0 || phaseChanged || activeChanged || triggerChanged || summaryOrMetaChanged;
+    if (!hasMeaningfulChange) {
+      skippedUnchangedCount += 1;
+      return;
+    }
+
+    bumpStateVersion();
     const isCriticalTransition =
-      effects.length > 0 ||
-      (phaseChanged &&
-        (nextPhase === "waiting_idle" ||
-          nextPhase === "summoned" ||
-          nextPhase === "snoozed" ||
-          nextPhase === "watching"));
+      effects.length > 0 || phaseChanged || activeChanged || triggerChanged;
 
     schedulePersist({ urgent: isCriticalTransition });
 
@@ -765,6 +1085,7 @@ export function createFocusSummonController(ctx, options = {}) {
     if (phaseChanged || effects.length > 0) {
       syncScheduler();
     }
+    broadcastState({ immediate: isCriticalTransition });
   }
 
   function onSessionEvent(session, event) {
@@ -837,39 +1158,65 @@ export function createFocusSummonController(ctx, options = {}) {
           }
           if (sub === "pin" || (sub === "toggle" && !sm.getSnapshot(nowFn()).pinnedSessions.some((x) => x.sessionId === sid))) {
             const res = sm.pinSession(sid, resolveSessionMeta(ctx, null, sid), nowFn());
+            bumpStateVersion();
             flushPersistSync();
             syncScheduler();
+            broadcastState({ immediate: true });
             return res.warningMessage
               ? `已开启督办护航。${res.warningMessage}`
               : "已为当前线程开启「📌 督办护航」。";
           }
           if (sub === "unpin" || sub === "archive" || sub === "toggle") {
             const res = sm.archiveSession(sid, nowFn());
+            if (res.removed !== false) {
+              bumpStateVersion();
+            }
             flushPersistSync();
             await runEffects(res.effects || []);
             syncScheduler();
+            if (res.removed !== false) {
+              broadcastState({ immediate: true });
+            }
             return "已取消并归档当前线程的督办护航。";
           }
           if (sub === "summon") {
             const res = sm.summonNow(sid, nowFn());
+            if (res.ok) {
+              bumpStateVersion();
+            }
             flushPersistSync();
             await runEffects(res.effects || []);
             syncScheduler();
+            if (res.ok) {
+              broadcastState({ immediate: true });
+            }
             return res.ok ? "已立即将当前督办线程拉起至主屏。" : "当前线程尚未开启督办护航。";
           }
           if (sub === "snooze") {
             const mins = Number(parts[1]);
             const res = sm.snoozeSession(sid, Number.isFinite(mins) ? mins : undefined, nowFn());
+            if (res.ok) {
+              bumpStateVersion();
+            }
             flushPersistSync();
             await runEffects(res.effects || []);
             syncScheduler();
+            if (res.ok) {
+              broadcastState({ immediate: true });
+            }
             return res.ok ? "已将当前督办线程设为缓刑并退回副屏。" : "当前线程尚未开启督办护航。";
           }
           if (sub === "return") {
             const res = sm.dismissToSidecar(sid, {}, nowFn());
+            if (res.ok) {
+              bumpStateVersion();
+            }
             flushPersistSync();
             await runEffects(res.effects || []);
             syncScheduler();
+            if (res.ok) {
+              broadcastState({ immediate: true });
+            }
             return res.ok ? "已退回副屏继续观察。" : "当前线程尚未开启督办护航。";
           }
           return "用法：/focus [pin|unpin|summon|return|snooze 分钟|status]";
@@ -880,15 +1227,48 @@ export function createFocusSummonController(ctx, options = {}) {
     }
   }
 
+  const activeDisposers = [];
+
+  function cleanup() {
+    if (disposed) return;
+    disposed = true;
+    cancelPendingReturn();
+    if (schedulerTimer !== null) {
+      clearInterval(schedulerTimer);
+      schedulerTimer = null;
+    }
+    schedulerMode = "off";
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (broadcastTimer !== null) {
+      clearTimeout(broadcastTimer);
+      broadcastTimer = null;
+    }
+    for (const client of [...sseClients]) {
+      removeSseClient(client, { endResponse: true });
+    }
+    sseClients.clear();
+    for (const d of activeDisposers) {
+      try {
+        d();
+      } catch {
+        // 忽略卸载清理异常
+      }
+    }
+    activeDisposers.length = 0;
+    flushPersistSync();
+  }
+
   function start() {
-    const disposers = [];
     let routesRegistered = false;
 
     const directWs = ctx?.get?.("webServer") ?? ctx?.webServer;
     const directConn = ctx?.get?.("connection") ?? ctx?.connection;
     if (directWs && directConn) {
       routesRegistered = true;
-      disposers.push(...registerRoutesOn(ctx));
+      activeDisposers.push(...registerRoutesOn(ctx));
     }
 
     if (!routesRegistered && typeof ctx?.inject === "function") {
@@ -904,17 +1284,17 @@ export function createFocusSummonController(ctx, options = {}) {
             for (const d of routeDisposers) d();
           });
         } else {
-          disposers.push(...routeDisposers);
+          activeDisposers.push(...routeDisposers);
         }
       });
-      if (typeof injectDispose === "function") disposers.push(injectDispose);
+      if (typeof injectDispose === "function") activeDisposers.push(injectDispose);
     }
 
     if (typeof ctx.on === "function") {
       const evtDispose = ctx.on("session/event", onSessionEvent);
-      if (typeof evtDispose === "function") disposers.push(evtDispose);
+      if (typeof evtDispose === "function") activeDisposers.push(evtDispose);
       const errDispose = ctx.on("agent/error", onAgentError);
-      if (typeof errDispose === "function") disposers.push(errDispose);
+      if (typeof errDispose === "function") activeDisposers.push(errDispose);
     }
 
     const onBeforeExit = () => {
@@ -923,31 +1303,12 @@ export function createFocusSummonController(ctx, options = {}) {
       }
     };
     process.on("beforeExit", onBeforeExit);
-    disposers.push(() => process.off("beforeExit", onBeforeExit));
+    activeDisposers.push(() => process.off("beforeExit", onBeforeExit));
 
     const cmdDispose = registerSlashCommand(ctx);
-    if (typeof cmdDispose === "function") disposers.push(cmdDispose);
+    if (typeof cmdDispose === "function") activeDisposers.push(cmdDispose);
 
     syncScheduler();
-
-    const cleanup = () => {
-      if (disposed) return;
-      disposed = true;
-      cancelPendingReturn();
-      if (schedulerTimer !== null) {
-        clearInterval(schedulerTimer);
-        schedulerTimer = null;
-      }
-      schedulerMode = "off";
-      for (const d of disposers) {
-        try {
-          d();
-        } catch {
-          // 忽略卸载清理异常
-        }
-      }
-      flushPersistSync();
-    };
 
     if (typeof ctx.effect === "function") {
       ctx.effect(() => cleanup);
@@ -958,6 +1319,7 @@ export function createFocusSummonController(ctx, options = {}) {
 
   return {
     start,
+    cleanup,
     stateMachine: sm,
     bridge,
     onSessionEvent,
@@ -965,9 +1327,12 @@ export function createFocusSummonController(ctx, options = {}) {
     runSchedulerTick,
     syncScheduler,
     handleStateRequest,
+    handleEventsRequest,
     handlePinRequest,
     handleActionRequest,
     handleConfigRequest,
+    broadcastState,
+    getSseStats,
     schedulePersist,
     flushPersistSync,
     getPersistenceStats,
