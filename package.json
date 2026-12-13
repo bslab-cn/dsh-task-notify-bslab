@@ -20,6 +20,7 @@
     "cordis.patch.yml",
     "lib/",
     "native/macos-window-bridge.swift",
+    "native/macos-preview-hud.swift",
     "scripts/",
     "README.md"
   ],

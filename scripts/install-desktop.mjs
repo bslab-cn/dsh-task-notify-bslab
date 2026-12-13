@@ -89,6 +89,7 @@ function buildMarkedPatchBlock() {
     "    summonWidthRatio: 0.72",
     "    summonHeightRatio: 0.86",
     "    enableNativeBridge: true",
+    "    enableNativeHud: true",
     "    avoidWhenLocked: true",
     "    avoidWhenFullscreen: true",
     "    avoidMeetingApps: true",

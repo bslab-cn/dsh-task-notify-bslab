@@ -12,6 +12,7 @@ import {
   normalizeConfig,
 } from "./lib/state-machine.js";
 import { createWindowBridge } from "./lib/window-bridge.js";
+import { createPreviewHudController } from "./lib/preview-hud.js";
 import { evaluateSceneGuard } from "./lib/scene-guard.js";
 
 export const name = "dsh-focus-summon";
@@ -190,6 +191,7 @@ export function createFocusSummonController(ctx, options = {}) {
     createWindowBridge({
       stateFile: options.bridgeStateFile,
     });
+  const previewHud = options.previewHud ?? createPreviewHudController();
 
   const hasCustomWriteFile = typeof options.writeFileImpl === "function";
   const writeFileImpl = hasCustomWriteFile ? options.writeFileImpl : writeFileSync;
@@ -384,7 +386,64 @@ export function createFocusSummonController(ctx, options = {}) {
       bridge: bridgeStatus,
       pendingWork: sm.hasPendingWork(now),
       sceneGuard: lastSceneDecision,
+      hud: typeof previewHud?.getStatus === "function" ? previewHud.getStatus() : null,
     };
+  }
+
+  function syncPreviewHud(snapshot, idleMs, sceneDecision, cfg) {
+    if (!previewHud) return;
+    const blocked = Boolean(sceneDecision && sceneDecision.allowed === false);
+    const previews = Array.isArray(snapshot?.previewSessions) ? snapshot.previewSessions : [];
+    if (!cfg?.enabled || cfg?.enableNativeHud === false || blocked || previews.length === 0) {
+      previewHud.hide({ resetDismiss: previews.length === 0 });
+      return;
+    }
+    const target = previews[0];
+    const remainingMs = Math.max(0, cfg.idleGuardMs - (Number(idleMs) || 0));
+    previewHud.show({
+      sessionId: target.sessionId,
+      title: target.title || target.sessionId,
+      detail: target.lastSummary || target.triggerDetail || "",
+      reason: target.triggerReason || "turn-end",
+      remainingMs,
+      totalMs: cfg.idleGuardMs,
+      snoozeMinutes: cfg.snoozeMinutes,
+      waitingSince: target.waitingSince,
+    });
+  }
+
+  function handleHudAction(msg) {
+    if (disposed || !msg || typeof msg !== "object") return;
+    const action = String(msg.action || "").trim();
+    const sid = String(msg.sessionId || "").trim();
+    if (!sid) return;
+    if (action === "summon") {
+      const res = sm.summonNow(sid, nowFn());
+      if (res?.ok) {
+        previewHud.hide({ resetDismiss: true });
+        bumpStateVersion();
+        flushPersistSync();
+        void runEffects(res.effects || []);
+        syncScheduler();
+        broadcastState({ immediate: true });
+      }
+    } else if (action === "snooze") {
+      const res = sm.snoozeSession(sid, msg.minutes, nowFn());
+      if (res?.ok) {
+        previewHud.hide({ resetDismiss: true });
+        bumpStateVersion();
+        flushPersistSync();
+        void runEffects(res.effects || []);
+        syncScheduler();
+        broadcastState({ immediate: true });
+      }
+    } else if (action === "dismiss_hud") {
+      previewHud.hide({ resetDismiss: false });
+    }
+  }
+
+  if (typeof previewHud?.setActionHandler === "function") {
+    previewHud.setActionHandler(handleHudAction);
   }
 
   // 仅当“是否暂避及原因”真正变化时才视为变更；无数据与放行等价，避免空转 tick 产生多余广播
@@ -640,6 +699,7 @@ export function createFocusSummonController(ctx, options = {}) {
     try {
       const cfg = sm.getConfig();
       if (!cfg.enabled) {
+        previewHud?.hide?.({ resetDismiss: true });
         syncScheduler();
         return;
       }
@@ -710,6 +770,7 @@ export function createFocusSummonController(ctx, options = {}) {
 
       const effects = sm.evaluateTick({ idleMs, sceneDecision, now: evalNow });
       const afterSnap = sm.getSnapshot(evalNow);
+      syncPreviewHud(afterSnap, idleMs, sceneDecision, cfg);
       const mutated =
         effects.length > 0 || sceneChanged || didTickMutateSnapshot(beforeSnap, afterSnap);
 
@@ -1302,6 +1363,11 @@ export function createFocusSummonController(ctx, options = {}) {
     if (disposed) return;
     disposed = true;
     cancelPendingReturn();
+    try {
+      previewHud?.dispose?.();
+    } catch {
+      // 忽略 HUD 回收异常
+    }
     if (schedulerTimer !== null) {
       clearInterval(schedulerTimer);
       schedulerTimer = null;
@@ -1391,6 +1457,7 @@ export function createFocusSummonController(ctx, options = {}) {
     cleanup,
     stateMachine: sm,
     bridge,
+    previewHud,
     onSessionEvent,
     onAgentError,
     runSchedulerTick,

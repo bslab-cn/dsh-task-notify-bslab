@@ -14,6 +14,7 @@
         summonWidthRatio: 0.72
         summonHeightRatio: 0.86
         enableNativeBridge: true
+        enableNativeHud: true
         # 防社死智能避让（锁屏 / 系统认证弹窗 / 全屏独占 / 会议录屏 / 免打扰时段）
         avoidWhenLocked: true
         avoidWhenFullscreen: true

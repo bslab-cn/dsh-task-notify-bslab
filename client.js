@@ -436,6 +436,7 @@ window.__ModuleLoader__.load({
       let state = {
         snapshot: null,
         bridge: null,
+        hud: null,
         sceneGuard: null,
         toast: null,
         loading: false,
@@ -563,6 +564,7 @@ window.__ModuleLoader__.load({
 
         const nextSnap = data.state || state.snapshot;
         const nextBridge = data.bridge !== undefined ? data.bridge : state.bridge;
+        const nextHud = data.hud !== undefined ? data.hud : state.hud;
         const nextSceneGuard = data.sceneGuard !== undefined ? data.sceneGuard : state.sceneGuard;
         const nextActiveId = nextSnap?.activeSummonedSessionId || null;
 
@@ -578,6 +580,7 @@ window.__ModuleLoader__.load({
           ...state,
           snapshot: nextSnap,
           bridge: nextBridge,
+          hud: nextHud,
           sceneGuard: nextSceneGuard,
           lastVersion,
         };
@@ -1257,6 +1260,11 @@ window.__ModuleLoader__.load({
                   `${sceneGuardText}（${snap.sceneGuard?.detail || "场景解除后自动补呈报"}）`,
                 )
               : null,
+            renderToggleRow(
+              `主屏原生防打字 HUD 浮条（绝不抢焦点${snap.hud?.binaryBuilt ? " · 已就绪" : ""}）`,
+              "enableNativeHud",
+              cfg.enableNativeHud !== false,
+            ),
             renderToggleRow("锁屏 / 系统认证弹窗时避让", "avoidWhenLocked", cfg.avoidWhenLocked !== false),
             renderToggleRow("全屏应用运行时避让", "avoidWhenFullscreen", cfg.avoidWhenFullscreen !== false),
             renderToggleRow("会议 / 录屏软件运行时避让", "avoidMeetingApps", cfg.avoidMeetingApps !== false),
