@@ -35,3 +35,7 @@
         reconcileManualReturn: true
         manualReturnBehavior: "dismiss"
         summonGraceMs: 2500
+        # 连续缓刑防拖延提醒与明日再办恢复时刻
+        procrastinationThreshold: 3
+        tomorrowResumeHour: 9
+        tomorrowResumeMinute: 30

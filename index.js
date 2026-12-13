@@ -236,6 +236,8 @@ export function createFocusSummonController(ctx, options = {}) {
   let displayModeChangeCount = 0;
   let reconcileCount = 0;
   let pendingReturnTimer = null;
+  /** @type {{ sessionId: string | null, scheduledAt: number, executeAt: number, delayMs: number, reason: string } | null} */
+  let pendingReturnInfo = null;
   let cachedBridgeStatus = null;
   let cachedBridgeAt = 0;
   /** @type {{ allowed: boolean, blockedReason: string | null, detail: string, checkedAt: number, scene: any } | null} */
@@ -369,11 +371,18 @@ export function createFocusSummonController(ctx, options = {}) {
     };
   }
 
-  function cancelPendingReturn() {
+  function cancelPendingReturn({ broadcast = false } = {}) {
+    const hadPending = pendingReturnTimer !== null || pendingReturnInfo !== null;
     if (pendingReturnTimer !== null) {
       clearTimeout(pendingReturnTimer);
       pendingReturnTimer = null;
     }
+    pendingReturnInfo = null;
+    if (hadPending && broadcast && !disposed) {
+      bumpStateVersion();
+      broadcastState({ immediate: true });
+    }
+    return hadPending;
   }
 
   function bumpStateVersion() {
@@ -389,6 +398,7 @@ export function createFocusSummonController(ctx, options = {}) {
       state: sm.getSnapshot(now),
       bridge: bridgeStatus,
       pendingWork: sm.hasPendingWork(now),
+      pendingReturn: pendingReturnInfo ? { ...pendingReturnInfo } : null,
       sceneGuard: lastSceneDecision,
       hud: typeof previewHud?.getStatus === "function" ? previewHud.getStatus() : null,
     };
@@ -607,7 +617,9 @@ export function createFocusSummonController(ctx, options = {}) {
         Boolean(a.previewActive) !== Boolean(b.previewActive) ||
         a.triggerReason !== b.triggerReason ||
         (a.deferredReason ?? null) !== (b.deferredReason ?? null) ||
-        (a.deferredDetail ?? null) !== (b.deferredDetail ?? null)
+        (a.deferredDetail ?? null) !== (b.deferredDetail ?? null) ||
+        (a.snoozeCount ?? 0) !== (b.snoozeCount ?? 0) ||
+        Boolean(a.procrastinationWarning) !== Boolean(b.procrastinationWarning)
       ) {
         return true;
       }
@@ -638,7 +650,7 @@ export function createFocusSummonController(ctx, options = {}) {
   }
 
   async function executeSummonWindow() {
-    cancelPendingReturn();
+    cancelPendingReturn({ broadcast: true });
     const cfg = sm.getConfig();
     if (!cfg.enableNativeBridge) {
       return { ok: false, skipped: true, reason: "bridge_disabled" };
@@ -674,14 +686,32 @@ export function createFocusSummonController(ctx, options = {}) {
       } else if (effect.type === "return_window") {
         const delayMs = Number.isFinite(effect.delayMs) ? Math.max(0, effect.delayMs) : 0;
         if (delayMs === 0) {
-          cancelPendingReturn();
+          cancelPendingReturn({ broadcast: true });
           results.push({ effect, bridge: await executeReturnWindow() });
         } else {
-          cancelPendingReturn();
+          cancelPendingReturn({ broadcast: false });
+          const scheduledAt = nowFn();
+          pendingReturnInfo = {
+            sessionId: effect.sessionId || null,
+            scheduledAt,
+            executeAt: scheduledAt + delayMs,
+            delayMs,
+            reason: effect.reason || "submitted",
+          };
+          bumpStateVersion();
+          broadcastState({ immediate: true });
           pendingReturnTimer = setTimeout(() => {
             pendingReturnTimer = null;
+            pendingReturnInfo = null;
             if (!disposed) {
-              void executeReturnWindow();
+              bumpStateVersion();
+              broadcastState({ immediate: true });
+              void executeReturnWindow().then((res) => {
+                if (!disposed && !res?.skipped) {
+                  bumpStateVersion();
+                  broadcastState({ immediate: true });
+                }
+              });
             }
           }, delayMs);
           if (typeof pendingReturnTimer.unref === "function") {
@@ -1042,6 +1072,7 @@ export function createFocusSummonController(ctx, options = {}) {
       version: stateVersion,
       result,
       effectResults,
+      pendingReturn: pendingReturnInfo ? { ...pendingReturnInfo } : null,
       state: sm.getSnapshot(nowFn()),
       bridge: bridgeStatus,
     });
@@ -1065,10 +1096,30 @@ export function createFocusSummonController(ctx, options = {}) {
       "test-summon": "testSummon",
       "test-return": "testReturn",
       "summon-now": "summon",
+      "cancel-return": "cancelReturn",
+      "snooze-tomorrow": "snoozeTomorrow",
     };
     const action = actionAlias[rawAction] || rawAction;
     const snap = sm.getSnapshot(nowFn());
     const targetSid = String(body.sessionId || snap.activeSummonedSessionId || "").trim();
+
+    if (action === "cancelReturn") {
+      const cancelled = cancelPendingReturn({ broadcast: false });
+      if (cancelled) {
+        bumpStateVersion();
+        broadcastState({ immediate: true });
+      }
+      sendJson(res, 200, {
+        ok: true,
+        cancelled,
+        version: stateVersion,
+        action,
+        pendingReturn: null,
+        state: sm.getSnapshot(nowFn()),
+        bridge: cachedBridgeStatus,
+      });
+      return;
+    }
 
     if (action === "requestAccessibility") {
       const axRes = await bridge.requestAccessibility({ prompt: true });
@@ -1102,6 +1153,7 @@ export function createFocusSummonController(ctx, options = {}) {
     }
 
     if (action === "testReturn") {
+      cancelPendingReturn({ broadcast: false });
       const bridgeRes = await executeReturnWindow();
       bumpStateVersion();
       broadcastState({ immediate: true });
@@ -1110,6 +1162,7 @@ export function createFocusSummonController(ctx, options = {}) {
         version: stateVersion,
         action,
         bridgeRes,
+        pendingReturn: null,
         bridge: cachedBridgeStatus,
         state: sm.getSnapshot(nowFn()),
       });
@@ -1121,6 +1174,8 @@ export function createFocusSummonController(ctx, options = {}) {
       result = sm.summonNow(targetSid, nowFn());
     } else if (action === "snooze") {
       result = sm.snoozeSession(targetSid, body.minutes, nowFn());
+    } else if (action === "snoozeTomorrow") {
+      result = sm.snoozeUntilTomorrow(targetSid, nowFn());
     } else if (action === "archive") {
       result = sm.archiveSession(targetSid, nowFn());
     } else if (action === "dismiss" || action === "return") {
@@ -1168,6 +1223,7 @@ export function createFocusSummonController(ctx, options = {}) {
       action,
       result,
       effectResults,
+      pendingReturn: pendingReturnInfo ? { ...pendingReturnInfo } : null,
       state: sm.getSnapshot(nowFn()),
       bridge: bridgeStatus,
     });
@@ -1203,6 +1259,7 @@ export function createFocusSummonController(ctx, options = {}) {
       ok: true,
       version: stateVersion,
       config: updated,
+      pendingReturn: pendingReturnInfo ? { ...pendingReturnInfo } : null,
       state: sm.getSnapshot(nowFn()),
     });
   }
@@ -1266,9 +1323,17 @@ export function createFocusSummonController(ctx, options = {}) {
       beforeEntry.lastSummary !== afterEntry?.lastSummary ||
       beforeEntry.title !== afterEntry?.title ||
       beforeEntry.cwd !== afterEntry?.cwd;
+    const snoozeChanged =
+      (beforeEntry.snoozeCount ?? 0) !== (afterEntry?.snoozeCount ?? 0) ||
+      Boolean(beforeEntry.procrastinationWarning) !== Boolean(afterEntry?.procrastinationWarning);
 
     const hasMeaningfulChange =
-      effects.length > 0 || phaseChanged || activeChanged || triggerChanged || summaryOrMetaChanged;
+      effects.length > 0 ||
+      phaseChanged ||
+      activeChanged ||
+      triggerChanged ||
+      summaryOrMetaChanged ||
+      snoozeChanged;
     if (!hasMeaningfulChange) {
       skippedUnchangedCount += 1;
       return;
@@ -1276,17 +1341,20 @@ export function createFocusSummonController(ctx, options = {}) {
 
     bumpStateVersion();
     const isCriticalTransition =
-      effects.length > 0 || phaseChanged || activeChanged || triggerChanged;
+      effects.length > 0 || phaseChanged || activeChanged || triggerChanged || snoozeChanged;
 
     schedulePersist({ urgent: isCriticalTransition });
 
+    const versionBeforeEffects = stateVersion;
     if (effects.length > 0) {
       void runEffects(effects);
     }
     if (phaseChanged || effects.length > 0) {
       syncScheduler();
     }
-    broadcastState({ immediate: isCriticalTransition });
+    if (stateVersion === versionBeforeEffects) {
+      broadcastState({ immediate: isCriticalTransition });
+    }
   }
 
   function onSessionEvent(session, event) {
@@ -1341,7 +1409,8 @@ export function createFocusSummonController(ctx, options = {}) {
     try {
       return commands.register({
         name: "focus",
-        description: "防烂尾·主屏糊脸督办控制（pin / unpin / summon / return / snooze / status）",
+        description:
+          "防烂尾·主屏糊脸督办控制（pin / unpin / summon / return / snooze / tomorrow / cancel / status）",
         handler: async ({ args = "", sessionId = "" } = {}) => {
           const parts = String(args).trim().split(/\s+/).filter(Boolean);
           const sub = (parts[0] || "toggle").toLowerCase();
@@ -1353,6 +1422,14 @@ export function createFocusSummonController(ctx, options = {}) {
               .map((item) => `- ${item.title} (${item.phase})`)
               .join("\n");
             return `当前已督办 ${s.pinnedCount} 个线程${list ? `：\n${list}` : "。"}`;
+          }
+          if (sub === "cancel") {
+            const cancelled = cancelPendingReturn({ broadcast: false });
+            if (cancelled) {
+              bumpStateVersion();
+              broadcastState({ immediate: true });
+            }
+            return cancelled ? "已取消即将执行的自动退回副屏。" : "当前没有正在倒计时的退回任务。";
           }
           if (!sid) {
             return "未识别当前会话编号，请在会话内执行或点击顶栏「📌 督办」按钮。";
@@ -1407,6 +1484,21 @@ export function createFocusSummonController(ctx, options = {}) {
             }
             return res.ok ? "已将当前督办线程设为缓刑并退回副屏。" : "当前线程尚未开启督办护航。";
           }
+          if (sub === "tomorrow") {
+            const res = sm.snoozeUntilTomorrow(sid, nowFn());
+            if (res.ok) {
+              bumpStateVersion();
+            }
+            flushPersistSync();
+            await runEffects(res.effects || []);
+            syncScheduler();
+            if (res.ok) {
+              broadcastState({ immediate: true });
+            }
+            return res.ok
+              ? "已将该线程延至明日上午恢复督办，并退回副屏。"
+              : "当前线程尚未开启督办护航。";
+          }
           if (sub === "return") {
             const res = sm.dismissToSidecar(sid, {}, nowFn());
             if (res.ok) {
@@ -1420,7 +1512,7 @@ export function createFocusSummonController(ctx, options = {}) {
             }
             return res.ok ? "已退回副屏继续观察。" : "当前线程尚未开启督办护航。";
           }
-          return "用法：/focus [pin|unpin|summon|return|snooze 分钟|status]";
+          return "用法：/focus [pin|unpin|summon|return|snooze 分钟|tomorrow|cancel|status]";
         },
       });
     } catch {
@@ -1544,6 +1636,7 @@ export function createFocusSummonController(ctx, options = {}) {
     flushPersistSync,
     getPersistenceStats,
     getSceneGuardState: () => lastSceneDecision,
+    getPendingReturn: () => (pendingReturnInfo ? { ...pendingReturnInfo } : null),
     getSchedulerMode: () => schedulerMode,
     getWindowReconcileStats: () => ({
       lastDisplayMode,

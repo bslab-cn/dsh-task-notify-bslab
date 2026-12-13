@@ -108,6 +108,9 @@ function buildMarkedPatchBlock() {
     "    reconcileManualReturn: true",
     '    manualReturnBehavior: "dismiss"',
     "    summonGraceMs: 2500",
+    "    procrastinationThreshold: 3",
+    "    tomorrowResumeHour: 9",
+    "    tomorrowResumeMinute: 30",
   ].join("\n");
   return `${BEGIN_MARKER}\n${body}\n${END_MARKER}`;
 }

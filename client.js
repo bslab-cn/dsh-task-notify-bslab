@@ -144,6 +144,72 @@ window.__ModuleLoader__.load({
       return "";
     }
 
+    function isEditableEventTarget(target) {
+      if (!target || typeof target !== "object") return false;
+      if (target.isContentEditable === true) return true;
+      const rawCe =
+        typeof target.getAttribute === "function"
+          ? target.getAttribute("contenteditable")
+          : target.contentEditable;
+      if (typeof rawCe === "string") {
+        const ce = rawCe.trim().toLowerCase();
+        if (ce === "" || ce === "true" || ce === "plaintext-only") {
+          return true;
+        }
+      }
+      const tag = typeof target.tagName === "string" ? target.tagName.trim().toUpperCase() : "";
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    }
+
+    function matchFocusShortcut(event, options = {}) {
+      if (!event || typeof event !== "object") return null;
+      if (event.isComposing) return null;
+      if (isEditableEventTarget(event.target)) return null;
+
+      const hasActiveSession = Boolean(options?.hasActiveSession);
+      const hasPendingReturn = Boolean(options?.hasPendingReturn);
+      const key = typeof event.key === "string" ? event.key : "";
+      const code = typeof event.code === "string" ? event.code : "";
+
+      if (key === "Escape" || code === "Escape") {
+        if (event.altKey || event.shiftKey || event.metaKey || event.ctrlKey) return null;
+        if (hasPendingReturn) return "cancelReturn";
+        if (hasActiveSession) return "dismiss";
+        return null;
+      }
+
+      if (event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey) {
+        if (code === "KeyR" && hasActiveSession) return "dismiss";
+        if (code === "KeyS" && hasActiveSession) return "snooze";
+        if (code === "KeyD" && hasActiveSession) return "archive";
+      }
+
+      return null;
+    }
+
+    const OVERVIEW_PHASE_ORDER = {
+      summoned: 0,
+      waiting_idle: 1,
+      snoozed: 2,
+      watching: 3,
+    };
+
+    function sortSessionsForOverview(sessions) {
+      if (!Array.isArray(sessions)) return [];
+      return [...sessions].sort((a, b) => {
+        const pa = Object.prototype.hasOwnProperty.call(OVERVIEW_PHASE_ORDER, a?.phase)
+          ? OVERVIEW_PHASE_ORDER[a.phase]
+          : 99;
+        const pb = Object.prototype.hasOwnProperty.call(OVERVIEW_PHASE_ORDER, b?.phase)
+          ? OVERVIEW_PHASE_ORDER[b.phase]
+          : 99;
+        if (pa !== pb) return pa - pb;
+        const ta = Number.isFinite(Number(a?.pinnedAt)) ? Number(a.pinnedAt) : 0;
+        const tb = Number.isFinite(Number(b?.pinnedAt)) ? Number(b.pinnedAt) : 0;
+        return ta - tb;
+      });
+    }
+
     // =========================================================================
     // 原生样式注入
     // =========================================================================
@@ -423,6 +489,147 @@ window.__ModuleLoader__.load({
           color: var(--dsw-alias-state-business-primary, #3b82f6);
           font-weight: 600;
         }
+        .dsh-fs-header-group {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+        }
+        .dsh-fs-overview-btn {
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          height: 28px;
+          padding: 0 9px;
+          border-radius: 999px;
+          border: 1px solid var(--dsw-alias-border-l2, rgba(128, 134, 148, 0.28));
+          background: var(--dsw-alias-bg-layer-2, rgba(128, 134, 148, 0.1));
+          color: var(--dsw-alias-label-secondary, inherit);
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: all 0.16s ease;
+          white-space: nowrap;
+        }
+        .dsh-fs-overview-btn:hover,
+        .dsh-fs-overview-btn[data-active="true"] {
+          border-color: var(--dsw-alias-state-business-primary, #2563eb);
+          background: rgba(37, 99, 235, 0.14);
+          color: var(--dsw-alias-label-primary, inherit);
+        }
+        .dsh-fs-procrastination-pill {
+          font-size: 11px;
+          font-weight: 600;
+          padding: 2px 8px;
+          border-radius: 999px;
+          background: rgba(239, 68, 68, 0.18);
+          border: 1px solid rgba(239, 68, 68, 0.42);
+          color: #f87171;
+        }
+        .dsh-fs-btn-tomorrow {
+          border-color: rgba(99, 102, 241, 0.5);
+          background: rgba(99, 102, 241, 0.18);
+          color: #818cf8;
+        }
+        .dsh-fs-pending-return-bar {
+          pointer-events: auto;
+          background: var(--dsw-alias-bg-elevated, var(--dsw-alias-bg-base, rgba(28, 30, 36, 0.94)));
+          color: var(--dsw-alias-label-primary, inherit);
+          border: 1px solid rgba(245, 158, 11, 0.55);
+          box-shadow: 0 10px 30px rgba(0, 0, 0, 0.24);
+          backdrop-filter: blur(14px);
+          border-radius: 12px;
+          padding: 8px 14px;
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          font-size: 12px;
+          margin-top: 8px;
+        }
+        .dsh-fs-overview-backdrop {
+          position: fixed;
+          inset: 0;
+          pointer-events: auto;
+          background: rgba(10, 12, 18, 0.45);
+          backdrop-filter: blur(5px);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 20px;
+          z-index: 1060;
+        }
+        .dsh-fs-overview-card {
+          width: min(720px, calc(100vw - 32px));
+          max-height: min(78vh, 640px);
+          display: flex;
+          flex-direction: column;
+          background: var(--dsw-alias-bg-elevated, var(--dsw-alias-bg-base, rgba(26, 28, 34, 0.96)));
+          color: var(--dsw-alias-label-primary, inherit);
+          border: 1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.28));
+          box-shadow: 0 20px 50px rgba(0, 0, 0, 0.38);
+          backdrop-filter: blur(18px);
+          border-radius: 14px;
+          overflow: hidden;
+        }
+        .dsh-fs-overview-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 12px 16px;
+          border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.18));
+        }
+        .dsh-fs-overview-title {
+          font-size: 14px;
+          font-weight: 600;
+        }
+        .dsh-fs-overview-list {
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+          padding: 12px 16px;
+          overflow-y: auto;
+        }
+        .dsh-fs-overview-item {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          flex-wrap: wrap;
+          padding: 10px 12px;
+          border-radius: 10px;
+          border: 1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.2));
+          background: var(--dsw-alias-bg-layer-2, rgba(148, 163, 184, 0.08));
+        }
+        .dsh-fs-overview-item-warn {
+          border-color: rgba(239, 68, 68, 0.45);
+          background: rgba(239, 68, 68, 0.08);
+        }
+        .dsh-fs-overview-item-info {
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+          min-width: 220px;
+          flex: 1 1 260px;
+        }
+        .dsh-fs-overview-item-top {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .dsh-fs-overview-footer {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          flex-wrap: wrap;
+          padding: 10px 16px;
+          border-top: 1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.18));
+          font-size: 12px;
+        }
+        .dsh-fs-shortcut-hint {
+          font-size: 11px;
+          color: var(--dsw-alias-label-secondary, rgba(148, 163, 184, 0.85));
+        }
       `;
       document.head.appendChild(style);
     }
@@ -443,6 +650,8 @@ window.__ModuleLoader__.load({
         bridge: null,
         hud: null,
         sceneGuard: null,
+        pendingReturn: null,
+        overviewOpen: false,
         toast: null,
         loading: false,
         transport: "idle", // "sse" | "polling" | "idle"
@@ -571,6 +780,8 @@ window.__ModuleLoader__.load({
         const nextBridge = data.bridge !== undefined ? data.bridge : state.bridge;
         const nextHud = data.hud !== undefined ? data.hud : state.hud;
         const nextSceneGuard = data.sceneGuard !== undefined ? data.sceneGuard : state.sceneGuard;
+        const nextPendingReturn =
+          data.pendingReturn !== undefined ? data.pendingReturn : state.pendingReturn;
         const nextActiveId = nextSnap?.activeSummonedSessionId || null;
 
         if (shouldAutoOpenSummonedSession(prevActiveId, nextActiveId)) {
@@ -587,10 +798,22 @@ window.__ModuleLoader__.load({
           bridge: nextBridge,
           hud: nextHud,
           sceneGuard: nextSceneGuard,
+          pendingReturn: nextPendingReturn,
           lastVersion,
         };
         notify();
         return true;
+      }
+
+      function setOverviewOpen(nextOpen) {
+        const resolved = Boolean(nextOpen);
+        if (state.overviewOpen === resolved) return;
+        state = { ...state, overviewOpen: resolved };
+        notify();
+      }
+
+      function toggleOverview() {
+        setOverviewOpen(!state.overviewOpen);
       }
 
       async function requestJson(url, reqOptions = {}) {
@@ -829,6 +1052,8 @@ window.__ModuleLoader__.load({
         postPin,
         postAction,
         postConfig,
+        setOverviewOpen,
+        toggleOverview,
         showToast,
         dispose,
       };
@@ -885,21 +1110,41 @@ window.__ModuleLoader__.load({
           });
         };
 
+        const pinnedCount =
+          snap.snapshot?.pinnedCount ?? snap.snapshot?.pinnedSessions?.length ?? 0;
+
         return h(
-          "button",
-          {
-            type: "button",
-            className: "dsh-fs-pin-btn",
-            "data-tone": badge.tone,
-            title: isDeferred
-              ? `${pinnedItem.deferredDetail || "当前场景不宜打扰"}；场景解除后将自动补呈报。点击可取消督办`
-              : pinnedItem
-                ? "点击取消当前线程的督办护航"
-                : "开启督办护航：完工或等待审批时自动弹至主屏",
-            onClick: handleClick,
-          },
-          h("span", null, badge.icon),
-          h("span", null, badge.label),
+          "div",
+          { className: "dsh-fs-header-group" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "dsh-fs-pin-btn",
+              "data-tone": badge.tone,
+              title: isDeferred
+                ? `${pinnedItem.deferredDetail || "当前场景不宜打扰"}；场景解除后将自动补呈报。点击可取消督办`
+                : pinnedItem
+                  ? "点击取消当前线程的督办护航"
+                  : "开启督办护航：完工或等待审批时自动弹至主屏",
+              onClick: handleClick,
+            },
+            h("span", null, badge.icon),
+            h("span", null, badge.label),
+          ),
+          pinnedCount > 0
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "dsh-fs-overview-btn",
+                  "data-active": String(Boolean(snap.overviewOpen)),
+                  title: "展开督办作战室总览（管理全部已督办线程）",
+                  onClick: () => store.toggleOverview(),
+                },
+                `📋 ${pinnedCount}`,
+              )
+            : null,
         );
       }
 
@@ -908,10 +1153,14 @@ window.__ModuleLoader__.load({
         const active = snap.snapshot?.activeSession || null;
         const queue = snap.snapshot?.summonQueue || [];
         const previews = snap.snapshot?.previewSessions || [];
-        const snoozeMins = snap.snapshot?.config?.snoozeMinutes ?? 5;
+        const pinnedSessions = snap.snapshot?.pinnedSessions || [];
+        const cfg = snap.snapshot?.config || {};
+        const pendingReturn = snap.pendingReturn || null;
+        const overviewOpen = Boolean(snap.overviewOpen);
+        const snoozeMins = cfg.snoozeMinutes ?? 5;
         const extraQueueCount = Math.max(0, queue.length - 1);
 
-        if (!active && previews.length === 0 && !snap.toast) {
+        if (!active && previews.length === 0 && !snap.toast && !pendingReturn && !overviewOpen) {
           return null;
         }
 
@@ -923,13 +1172,22 @@ window.__ModuleLoader__.load({
           }
         };
 
+        const sortedOverviewSessions = overviewOpen ? sortSessionsForOverview(pinnedSessions) : [];
+
         return h(
           "div",
           { className: "dsh-fs-overlay-root" },
           active
             ? h(
                 "div",
-                { className: "dsh-fs-banner" },
+                {
+                  className: "dsh-fs-banner",
+                  onMouseEnter: () => {
+                    if (snap.pendingReturn) {
+                      void store.postAction({ action: "cancelReturn" });
+                    }
+                  },
+                },
                 h(
                   "div",
                   { className: "dsh-fs-banner-info" },
@@ -945,6 +1203,13 @@ window.__ModuleLoader__.load({
                       formatTriggerLabel(active.triggerReason),
                     ),
                     h("span", { className: "dsh-fs-title" }, active.title || active.sessionId),
+                    active.procrastinationWarning
+                      ? h(
+                          "span",
+                          { className: "dsh-fs-procrastination-pill" },
+                          `🔥 已连续缓刑 ${active.snoozeCount} 次`,
+                        )
+                      : null,
                     formatSummonOriginText(active.summonOrigin)
                       ? h(
                           "span",
@@ -1007,6 +1272,21 @@ window.__ModuleLoader__.load({
                     },
                     `⏰ 缓刑 ${snoozeMins} 分钟`,
                   ),
+                  active.procrastinationWarning
+                    ? h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "dsh-fs-btn dsh-fs-btn-tomorrow",
+                          onClick: () =>
+                            void store.postAction({
+                              action: "snoozeTomorrow",
+                              sessionId: active.sessionId,
+                            }),
+                        },
+                        "🌙 明日再办",
+                      )
+                    : null,
                   h(
                     "button",
                     {
@@ -1020,6 +1300,22 @@ window.__ModuleLoader__.load({
                     },
                     "✅ 收尾归档",
                   ),
+                ),
+              )
+            : null,
+          pendingReturn
+            ? h(
+                "div",
+                { className: "dsh-fs-pending-return-bar" },
+                h("span", null, "⏳ 即将自动退回副屏"),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-fs-btn dsh-fs-btn-primary",
+                    onClick: () => void store.postAction({ action: "cancelReturn" }),
+                  },
+                  "✋ 留下别走",
                 ),
               )
             : null,
@@ -1062,6 +1358,185 @@ window.__ModuleLoader__.load({
                 ),
               )
             : null,
+          overviewOpen
+            ? h(
+                "div",
+                {
+                  className: "dsh-fs-overview-backdrop",
+                  onClick: (evt) => {
+                    if (evt.target === evt.currentTarget) {
+                      store.setOverviewOpen(false);
+                    }
+                  },
+                },
+                h(
+                  "div",
+                  { className: "dsh-fs-overview-card" },
+                  h(
+                    "div",
+                    { className: "dsh-fs-overview-head" },
+                    h(
+                      "div",
+                      { className: "dsh-fs-overview-title" },
+                      `📌 督办作战室（${sortedOverviewSessions.length}）`,
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-btn",
+                        onClick: () => store.setOverviewOpen(false),
+                      },
+                      "✕ 关闭",
+                    ),
+                  ),
+                  h(
+                    "div",
+                    { className: "dsh-fs-overview-list" },
+                    sortedOverviewSessions.length === 0
+                      ? h(
+                          "div",
+                          { className: "dsh-fs-summary" },
+                          "暂无已点亮督办的线程。",
+                        )
+                      : sortedOverviewSessions.map((item) => {
+                          const itemDeferred = Boolean(
+                            item.phase === "waiting_idle" && item.deferredReason,
+                          );
+                          const itemBadge = itemDeferred
+                            ? {
+                                label: `暂避：${formatSceneBlockedLabel(item.deferredReason)}`,
+                                icon: "🔇",
+                              }
+                            : formatPhaseBadge(item.phase, item.snoozeRemainingMs);
+                          const detailText =
+                            item.phase === "snoozed"
+                              ? `缓刑剩余 ${formatCountdownText(item.snoozeRemainingMs)}`
+                              : item.lastSummary || item.triggerDetail || "静默护航中";
+
+                          return h(
+                            "div",
+                            {
+                              key: item.sessionId,
+                              className: item.procrastinationWarning
+                                ? "dsh-fs-overview-item dsh-fs-overview-item-warn"
+                                : "dsh-fs-overview-item",
+                            },
+                            h(
+                              "div",
+                              { className: "dsh-fs-overview-item-info" },
+                              h(
+                                "div",
+                                { className: "dsh-fs-overview-item-top" },
+                                h(
+                                  "span",
+                                  { className: "dsh-fs-badge" },
+                                  `${itemBadge.icon} ${itemBadge.label}`,
+                                ),
+                                h(
+                                  "span",
+                                  { className: "dsh-fs-title" },
+                                  item.title || item.sessionId,
+                                ),
+                                item.procrastinationWarning
+                                  ? h(
+                                      "span",
+                                      { className: "dsh-fs-procrastination-pill" },
+                                      `🔥 连续缓刑 ${item.snoozeCount} 次`,
+                                    )
+                                  : item.snoozeCount > 0
+                                    ? h(
+                                        "span",
+                                        { className: "dsh-fs-queue-pill" },
+                                        `缓刑 ${item.snoozeCount} 次`,
+                                      )
+                                    : null,
+                              ),
+                              h("div", { className: "dsh-fs-summary" }, detailText),
+                            ),
+                            h(
+                              "div",
+                              { className: "dsh-fs-actions" },
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "dsh-fs-btn",
+                                  onClick: () => {
+                                    openSession(item.sessionId);
+                                    store.setOverviewOpen(false);
+                                  },
+                                },
+                                "🎯 跳转",
+                              ),
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "dsh-fs-btn",
+                                  onClick: () => {
+                                    void store.postAction({
+                                      action: "summon",
+                                      sessionId: item.sessionId,
+                                    });
+                                    store.setOverviewOpen(false);
+                                  },
+                                },
+                                "⚡ 拉起",
+                              ),
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "dsh-fs-btn dsh-fs-btn-warn",
+                                  onClick: () =>
+                                    void store.postAction({
+                                      action: "snooze",
+                                      sessionId: item.sessionId,
+                                      minutes: snoozeMins,
+                                    }),
+                                },
+                                "⏰ 缓刑",
+                              ),
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "dsh-fs-btn dsh-fs-btn-primary",
+                                  onClick: () =>
+                                    void store.postAction({
+                                      action: "archive",
+                                      sessionId: item.sessionId,
+                                    }),
+                                },
+                                "✅ 归档",
+                              ),
+                            ),
+                          );
+                        }),
+                  ),
+                  h(
+                    "div",
+                    { className: "dsh-fs-overview-footer" },
+                    h(
+                      "span",
+                      { className: "dsh-fs-shortcut-hint" },
+                      "快捷键：Esc 撤销/退回 · ⌥⇧R 退回 · ⌥⇧S 缓刑 · ⌥⇧D 归档",
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-seg-btn",
+                        "data-active": String(cfg.enabled !== false),
+                        onClick: () => void store.postConfig({ enabled: cfg.enabled === false }),
+                      },
+                      cfg.enabled !== false ? "⏸ 暂停全局督办" : "▶ 恢复全局督办",
+                    ),
+                  ),
+                ),
+              )
+            : null,
         );
       }
 
@@ -1074,8 +1549,10 @@ window.__ModuleLoader__.load({
         const cfg = snap.snapshot?.config || {
           enabled: true,
           autoReturnOnSubmit: true,
+          autoReturnDelayMs: 300,
           idleGuardMs: 2000,
           snoozeMinutes: 5,
+          procrastinationThreshold: 3,
           maxPinnedSessions: 2,
         };
         const bridge = snap.bridge || {};
@@ -1189,6 +1666,28 @@ window.__ModuleLoader__.load({
             h(
               "div",
               { className: "dsh-fs-row" },
+              h("span", null, "批完退回延迟"),
+              h(
+                "div",
+                { className: "dsh-fs-seg" },
+                [300, 1200, 2500].map((ms) =>
+                  h(
+                    "button",
+                    {
+                      key: ms,
+                      type: "button",
+                      className: "dsh-fs-seg-btn",
+                      "data-active": String((cfg.autoReturnDelayMs ?? 300) === ms),
+                      onClick: () => void store.postConfig({ autoReturnDelayMs: ms }),
+                    },
+                    `${ms / 1000}s`,
+                  ),
+                ),
+              ),
+            ),
+            h(
+              "div",
+              { className: "dsh-fs-row" },
               h("span", null, "防打字停手缓冲"),
               h(
                 "div",
@@ -1226,6 +1725,28 @@ window.__ModuleLoader__.load({
                       onClick: () => void store.postConfig({ snoozeMinutes: mins }),
                     },
                     `${mins}m`,
+                  ),
+                ),
+              ),
+            ),
+            h(
+              "div",
+              { className: "dsh-fs-row" },
+              h("span", null, "连续缓刑提醒阈值"),
+              h(
+                "div",
+                { className: "dsh-fs-seg" },
+                [2, 3, 5].map((cnt) =>
+                  h(
+                    "button",
+                    {
+                      key: cnt,
+                      type: "button",
+                      className: "dsh-fs-seg-btn",
+                      "data-active": String((cfg.procrastinationThreshold ?? 3) === cnt),
+                      onClick: () => void store.postConfig({ procrastinationThreshold: cnt }),
+                    },
+                    `${cnt} 次`,
                   ),
                 ),
               ),
@@ -1434,10 +1955,54 @@ window.__ModuleLoader__.load({
         );
       }
 
+      let keydownListener = null;
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        keydownListener = (evt) => {
+          const cur = store.getState();
+          if (
+            cur.overviewOpen &&
+            (evt?.key === "Escape" || evt?.code === "Escape") &&
+            !isEditableEventTarget(evt?.target) &&
+            !evt?.isComposing &&
+            !cur.pendingReturn
+          ) {
+            evt.preventDefault?.();
+            store.setOverviewOpen(false);
+            return;
+          }
+          const activeSid = cur.snapshot?.activeSession?.sessionId || null;
+          const action = matchFocusShortcut(evt, {
+            hasActiveSession: Boolean(activeSid),
+            hasPendingReturn: Boolean(cur.pendingReturn),
+          });
+          if (!action) return;
+          evt.preventDefault?.();
+          if (action === "cancelReturn") {
+            void store.postAction({ action: "cancelReturn" });
+          } else if (action === "dismiss" && activeSid) {
+            void store.postAction({ action: "dismiss", sessionId: activeSid });
+          } else if (action === "snooze" && activeSid) {
+            const mins = cur.snapshot?.config?.snoozeMinutes ?? 5;
+            void store.postAction({ action: "snooze", sessionId: activeSid, minutes: mins });
+          } else if (action === "archive" && activeSid) {
+            void store.postAction({ action: "archive", sessionId: activeSid });
+          }
+        };
+        window.addEventListener("keydown", keydownListener);
+      }
+
       let cleanedUp = false;
       const cleanup = () => {
         if (cleanedUp) return;
         cleanedUp = true;
+        if (
+          keydownListener &&
+          typeof window !== "undefined" &&
+          typeof window.removeEventListener === "function"
+        ) {
+          window.removeEventListener("keydown", keydownListener);
+          keydownListener = null;
+        }
         for (const dispose of disposers) {
           try {
             if (typeof dispose === "function") dispose();
@@ -1471,6 +2036,9 @@ window.__ModuleLoader__.load({
     exports.formatSceneBlockedLabel = formatSceneBlockedLabel;
     exports.formatSceneGuardText = formatSceneGuardText;
     exports.formatSummonOriginText = formatSummonOriginText;
+    exports.isEditableEventTarget = isEditableEventTarget;
+    exports.matchFocusShortcut = matchFocusShortcut;
+    exports.sortSessionsForOverview = sortSessionsForOverview;
 
     return module.exports;
   },
