@@ -6,7 +6,11 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createFocusSummonStateMachine, normalizeConfig } from "./lib/state-machine.js";
+import {
+  DEFAULT_CONFIG,
+  createFocusSummonStateMachine,
+  normalizeConfig,
+} from "./lib/state-machine.js";
 import { createWindowBridge } from "./lib/window-bridge.js";
 
 export const name = "dsh-focus-summon";
@@ -100,33 +104,35 @@ function getDefaultStateFile() {
   return path.join(os.homedir(), ".dsh", "focus-summon", "state.json");
 }
 
-function readPersistedState(stateFile) {
+function readPersistedSnapshot(stateFile) {
   try {
     if (!stateFile || !existsSync(stateFile)) return null;
     const raw = readFileSync(stateFile, "utf8");
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : null;
+    return parsed && typeof parsed === "object" ? { data: parsed, raw } : null;
   } catch {
     return null;
   }
 }
 
-function writePersistedStateAtomic(stateFile, stateObj) {
-  if (!stateFile) return;
-  try {
-    const dir = path.dirname(stateFile);
-    mkdirSync(dir, { recursive: true });
-    const tmpFile = path.join(dir, `.state.json.tmp.${process.pid}.${Date.now()}`);
-    writeFileSync(tmpFile, JSON.stringify(stateObj, null, 2), "utf8");
-    renameSync(tmpFile, stateFile);
-  } catch {
-    // 持久化失败不阻塞主流程
+function pickConfigPatch(input) {
+  if (!input || typeof input !== "object") return {};
+  const patch = {};
+  for (const key of Object.keys(DEFAULT_CONFIG)) {
+    if (Object.prototype.hasOwnProperty.call(input, key) && input[key] !== undefined) {
+      patch[key] = input[key];
+    }
   }
+  return patch;
+}
+
+function readTrimmedString(val) {
+  return typeof val === "string" ? val.trim() : "";
 }
 
 function resolveSessionMeta(ctx, session, sessionId) {
-  let title = String(session?.header?.title ?? session?.title ?? "").trim();
-  let cwd = String(session?.header?.cwd ?? session?.cwd ?? "").trim();
+  let title = readTrimmedString(session?.header?.title) || readTrimmedString(session?.title);
+  let cwd = readTrimmedString(session?.header?.cwd) || readTrimmedString(session?.cwd);
 
   if (!title || !cwd) {
     const sessionsSvc = ctx?.get?.("sessions") ?? ctx?.sessions;
@@ -137,7 +143,11 @@ function resolveSessionMeta(ctx, session, sessionId) {
       }
       if (!found && typeof sessionsSvc.values === "function") {
         for (const item of sessionsSvc.values()) {
-          const itemId = String(item?.header?.id ?? item?.id ?? "").trim();
+          const rawItemId = item?.header?.id ?? item?.id;
+          const itemId =
+            typeof rawItemId === "string" || typeof rawItemId === "number"
+              ? String(rawItemId).trim()
+              : "";
           if (itemId === sessionId) {
             found = item;
             break;
@@ -148,8 +158,12 @@ function resolveSessionMeta(ctx, session, sessionId) {
         found = sessionsSvc.list.getSnapshot()?.byId?.[sessionId] ?? null;
       }
       if (found) {
-        if (!title) title = String(found?.header?.title ?? found?.title ?? "").trim();
-        if (!cwd) cwd = String(found?.header?.cwd ?? found?.cwd ?? "").trim();
+        if (!title) {
+          title = readTrimmedString(found?.header?.title) || readTrimmedString(found?.title);
+        }
+        if (!cwd) {
+          cwd = readTrimmedString(found?.header?.cwd) || readTrimmedString(found?.cwd);
+        }
       }
     }
   }
@@ -167,8 +181,7 @@ function parseQueryParams(reqUrl) {
 }
 
 export function createFocusSummonController(ctx, options = {}) {
-  const initialConfig = normalizeConfig(options.config || {});
-  const sm = createFocusSummonStateMachine(initialConfig);
+  const patchConfig = pickConfigPatch(options.config);
   const stateFile = options.stateFile === undefined ? getDefaultStateFile() : options.stateFile;
   const nowFn = options.now ?? (() => Date.now());
   const bridge =
@@ -177,13 +190,29 @@ export function createFocusSummonController(ctx, options = {}) {
       stateFile: options.bridgeStateFile,
     });
 
-  // 恢复持久化状态（若存在）
-  const persisted = readPersistedState(stateFile);
-  if (persisted) {
-    sm.hydratePersistedState(persisted, nowFn());
-    if (options.config && typeof options.config === "object" && !persisted.config) {
-      sm.updateConfig(options.config);
-    }
+  const hasCustomWriteFile = typeof options.writeFileImpl === "function";
+  const writeFileImpl = hasCustomWriteFile ? options.writeFileImpl : writeFileSync;
+  const persistDebounceMs = Number.isFinite(Number(options.persistDebounceMs))
+    ? Math.max(0, Number(options.persistDebounceMs))
+    : 1200;
+  const urgentPersistDelayMs = Number.isFinite(Number(options.urgentPersistDelayMs))
+    ? Math.max(0, Number(options.urgentPersistDelayMs))
+    : 50;
+
+  let userConfig = {};
+  const persistedSnapshot = readPersistedSnapshot(stateFile);
+  if (persistedSnapshot?.data?.userConfig && typeof persistedSnapshot.data.userConfig === "object") {
+    userConfig = pickConfigPatch(persistedSnapshot.data.userConfig);
+  }
+
+  const sm = createFocusSummonStateMachine(
+    normalizeConfig({ ...DEFAULT_CONFIG, ...patchConfig, ...userConfig }),
+  );
+
+  // 恢复持久化会话清单，同时严格维持 DEFAULT_CONFIG < patchConfig < persisted.userConfig 优先级
+  if (persistedSnapshot?.data) {
+    sm.hydratePersistedState({ ...persistedSnapshot.data, config: undefined }, nowFn());
+    sm.updateConfig({ ...DEFAULT_CONFIG, ...patchConfig, ...userConfig });
   }
 
   let disposed = false;
@@ -194,8 +223,125 @@ export function createFocusSummonController(ctx, options = {}) {
   let cachedBridgeStatus = null;
   let cachedBridgeAt = 0;
 
-  function persistNow() {
-    writePersistedStateAtomic(stateFile, sm.exportPersistedState());
+  // 分级防抖持久化状态
+  let lastPersistedSerialized = null;
+  let persistTimer = null;
+  let pendingUrgent = false;
+  let writeCount = 0;
+  let skippedUnchangedCount = 0;
+  let scheduledCount = 0;
+  let dirty = false;
+  let tmpSeq = 0;
+
+  function buildPersistedPayload() {
+    return {
+      ...sm.exportPersistedState(),
+      userConfig: { ...userConfig },
+    };
+  }
+
+  function serializePersistedState() {
+    return JSON.stringify(buildPersistedPayload(), null, 2);
+  }
+
+  if (persistedSnapshot?.raw && persistedSnapshot.raw === serializePersistedState()) {
+    lastPersistedSerialized = persistedSnapshot.raw;
+  }
+
+  function clearPersistTimer() {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    pendingUrgent = false;
+  }
+
+  function writeStateToDisk(serialized) {
+    if (!stateFile) return false;
+    try {
+      const dir = path.dirname(stateFile);
+      try {
+        mkdirSync(dir, { recursive: true });
+      } catch (err) {
+        if (!hasCustomWriteFile) throw err;
+      }
+      tmpSeq += 1;
+      const tmpFile = path.join(dir, `.state.json.tmp.${process.pid}.${Date.now()}.${tmpSeq}`);
+      writeFileImpl(tmpFile, serialized, "utf8");
+      if (existsSync(tmpFile)) {
+        renameSync(tmpFile, stateFile);
+      }
+      return true;
+    } catch {
+      // 持久化失败不阻塞主流程
+      return false;
+    }
+  }
+
+  function flushPersistSync() {
+    clearPersistTimer();
+    const serialized = serializePersistedState();
+    if (serialized === lastPersistedSerialized) {
+      dirty = false;
+      skippedUnchangedCount += 1;
+      return false;
+    }
+    if (!stateFile) {
+      dirty = false;
+      return false;
+    }
+    const written = writeStateToDisk(serialized);
+    if (written) {
+      lastPersistedSerialized = serialized;
+      dirty = false;
+      writeCount += 1;
+      return true;
+    }
+    return false;
+  }
+
+  function schedulePersist({ urgent = false } = {}) {
+    if (disposed) return false;
+    scheduledCount += 1;
+    const serialized = serializePersistedState();
+    if (serialized === lastPersistedSerialized) {
+      dirty = false;
+      clearPersistTimer();
+      skippedUnchangedCount += 1;
+      return false;
+    }
+
+    dirty = true;
+    if (!stateFile) return false;
+
+    // 已有加急定时器等待时，不被后续非加急事件延后，也不无限推迟加急落盘窗口
+    if (persistTimer !== null && pendingUrgent) {
+      return true;
+    }
+
+    clearPersistTimer();
+    const delayMs = urgent ? urgentPersistDelayMs : persistDebounceMs;
+    pendingUrgent = Boolean(urgent);
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      pendingUrgent = false;
+      if (!disposed) {
+        flushPersistSync();
+      }
+    }, delayMs);
+    if (typeof persistTimer.unref === "function") {
+      persistTimer.unref();
+    }
+    return true;
+  }
+
+  function getPersistenceStats() {
+    return {
+      writeCount,
+      skippedUnchangedCount,
+      scheduledCount,
+      dirty,
+    };
   }
 
   function cancelPendingReturn() {
@@ -308,13 +454,13 @@ export function createFocusSummonController(ctx, options = {}) {
 
       const effects = sm.evaluateTick({ idleMs, now: nowFn() });
       if (effects.length > 0) {
-        persistNow();
+        schedulePersist({ urgent: true });
         await runEffects(effects);
       } else if (work.hasSnoozed) {
         // 如果刚刚有 snooze 到期转为 waiting_idle，及时落盘并切换到高频检查
         const afterWork = sm.hasPendingWork(nowFn());
         if (afterWork.hasWaitingIdle && !work.hasWaitingIdle) {
-          persistNow();
+          schedulePersist({ urgent: true });
         }
       }
       syncScheduler();
@@ -409,7 +555,7 @@ export function createFocusSummonController(ctx, options = {}) {
       result = sm.pinSession(sessionId, meta, nowFn());
     }
 
-    persistNow();
+    flushPersistSync();
     const effectResults = await runEffects(result.effects || []);
     syncScheduler();
 
@@ -517,7 +663,7 @@ export function createFocusSummonController(ctx, options = {}) {
       return;
     }
 
-    persistNow();
+    flushPersistSync();
     const effectResults = await runEffects(result.effects || []);
     syncScheduler();
 
@@ -543,8 +689,12 @@ export function createFocusSummonController(ctx, options = {}) {
       return;
     }
 
-    const updated = sm.updateConfig(body);
-    persistNow();
+    const patch = pickConfigPatch(body);
+    const updated = sm.updateConfig(patch);
+    for (const key of Object.keys(patch)) {
+      userConfig[key] = updated[key];
+    }
+    flushPersistSync();
     syncScheduler();
     sendJson(res, 200, {
       ok: true,
@@ -589,19 +739,78 @@ export function createFocusSummonController(ctx, options = {}) {
     return disposers;
   }
 
+  function dispatchSessionEvent(sessionId, event, meta) {
+    const now = nowFn();
+    const prevPhase = sm.getSessionPhase ? sm.getSessionPhase(sessionId) : null;
+    const effects = sm.handleSessionEvent(sessionId, event, meta, now);
+    if (!prevPhase) {
+      return;
+    }
+
+    const nextPhase = sm.getSessionPhase ? sm.getSessionPhase(sessionId) : null;
+    const phaseChanged = nextPhase !== prevPhase;
+    const isCriticalTransition =
+      effects.length > 0 ||
+      (phaseChanged &&
+        (nextPhase === "waiting_idle" ||
+          nextPhase === "summoned" ||
+          nextPhase === "snoozed" ||
+          nextPhase === "watching"));
+
+    schedulePersist({ urgent: isCriticalTransition });
+
+    if (effects.length > 0) {
+      void runEffects(effects);
+    }
+    if (phaseChanged || effects.length > 0) {
+      syncScheduler();
+    }
+  }
+
   function onSessionEvent(session, event) {
     if (disposed) return;
-    const sessionId = String(session?.header?.id ?? session?.id ?? "").trim();
+    if (!session || typeof session !== "object") return;
+    const rawId = session.header?.id ?? session.id;
+    const sessionId =
+      typeof rawId === "string" || typeof rawId === "number" ? String(rawId).trim() : "";
     if (!sessionId) return;
     const meta = resolveSessionMeta(ctx, session, sessionId);
-    const effects = sm.handleSessionEvent(sessionId, event, meta, nowFn());
-    if (effects.length > 0) {
-      persistNow();
-      void runEffects(effects);
-    } else if (sm.getSnapshot(nowFn()).pinnedSessions.some((s) => s.sessionId === sessionId)) {
-      persistNow();
+    dispatchSessionEvent(sessionId, event, meta);
+  }
+
+  function onAgentError(payloadOrSession, maybeEvent) {
+    if (disposed) return;
+    if (!payloadOrSession || typeof payloadOrSession !== "object") return;
+    const rawId =
+      payloadOrSession.sessionId ??
+      payloadOrSession.session?.header?.id ??
+      payloadOrSession.session?.id ??
+      payloadOrSession.header?.id ??
+      payloadOrSession.id ??
+      maybeEvent?.sessionId;
+    const sessionId =
+      typeof rawId === "string" || typeof rawId === "number" ? String(rawId).trim() : "";
+    if (!sessionId) return;
+
+    const sessionObj =
+      payloadOrSession.session && typeof payloadOrSession.session === "object"
+        ? payloadOrSession.session
+        : payloadOrSession.header || payloadOrSession.id
+          ? payloadOrSession
+          : null;
+    const meta = resolveSessionMeta(ctx, sessionObj, sessionId);
+
+    let rawData = {};
+    if (maybeEvent && typeof maybeEvent === "object") {
+      rawData =
+        maybeEvent.data && typeof maybeEvent.data === "object" ? maybeEvent.data : maybeEvent;
+    } else if (payloadOrSession.data && typeof payloadOrSession.data === "object") {
+      rawData = payloadOrSession.data;
+    } else {
+      rawData = payloadOrSession;
     }
-    syncScheduler();
+
+    dispatchSessionEvent(sessionId, { type: "agent/error", data: rawData }, meta);
   }
 
   function registerSlashCommand(targetCtx) {
@@ -628,7 +837,7 @@ export function createFocusSummonController(ctx, options = {}) {
           }
           if (sub === "pin" || (sub === "toggle" && !sm.getSnapshot(nowFn()).pinnedSessions.some((x) => x.sessionId === sid))) {
             const res = sm.pinSession(sid, resolveSessionMeta(ctx, null, sid), nowFn());
-            persistNow();
+            flushPersistSync();
             syncScheduler();
             return res.warningMessage
               ? `已开启督办护航。${res.warningMessage}`
@@ -636,14 +845,14 @@ export function createFocusSummonController(ctx, options = {}) {
           }
           if (sub === "unpin" || sub === "archive" || sub === "toggle") {
             const res = sm.archiveSession(sid, nowFn());
-            persistNow();
+            flushPersistSync();
             await runEffects(res.effects || []);
             syncScheduler();
             return "已取消并归档当前线程的督办护航。";
           }
           if (sub === "summon") {
             const res = sm.summonNow(sid, nowFn());
-            persistNow();
+            flushPersistSync();
             await runEffects(res.effects || []);
             syncScheduler();
             return res.ok ? "已立即将当前督办线程拉起至主屏。" : "当前线程尚未开启督办护航。";
@@ -651,14 +860,14 @@ export function createFocusSummonController(ctx, options = {}) {
           if (sub === "snooze") {
             const mins = Number(parts[1]);
             const res = sm.snoozeSession(sid, Number.isFinite(mins) ? mins : undefined, nowFn());
-            persistNow();
+            flushPersistSync();
             await runEffects(res.effects || []);
             syncScheduler();
             return res.ok ? "已将当前督办线程设为缓刑并退回副屏。" : "当前线程尚未开启督办护航。";
           }
           if (sub === "return") {
             const res = sm.dismissToSidecar(sid, {}, nowFn());
-            persistNow();
+            flushPersistSync();
             await runEffects(res.effects || []);
             syncScheduler();
             return res.ok ? "已退回副屏继续观察。" : "当前线程尚未开启督办护航。";
@@ -704,7 +913,17 @@ export function createFocusSummonController(ctx, options = {}) {
     if (typeof ctx.on === "function") {
       const evtDispose = ctx.on("session/event", onSessionEvent);
       if (typeof evtDispose === "function") disposers.push(evtDispose);
+      const errDispose = ctx.on("agent/error", onAgentError);
+      if (typeof errDispose === "function") disposers.push(errDispose);
     }
+
+    const onBeforeExit = () => {
+      if (!disposed) {
+        flushPersistSync();
+      }
+    };
+    process.on("beforeExit", onBeforeExit);
+    disposers.push(() => process.off("beforeExit", onBeforeExit));
 
     const cmdDispose = registerSlashCommand(ctx);
     if (typeof cmdDispose === "function") disposers.push(cmdDispose);
@@ -727,7 +946,7 @@ export function createFocusSummonController(ctx, options = {}) {
           // 忽略卸载清理异常
         }
       }
-      persistNow();
+      flushPersistSync();
     };
 
     if (typeof ctx.effect === "function") {
@@ -742,12 +961,16 @@ export function createFocusSummonController(ctx, options = {}) {
     stateMachine: sm,
     bridge,
     onSessionEvent,
+    onAgentError,
     runSchedulerTick,
     syncScheduler,
     handleStateRequest,
     handlePinRequest,
     handleActionRequest,
     handleConfigRequest,
+    schedulePersist,
+    flushPersistSync,
+    getPersistenceStats,
   };
 }
 
