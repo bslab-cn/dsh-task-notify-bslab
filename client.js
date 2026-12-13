@@ -106,6 +106,39 @@ window.__ModuleLoader__.load({
       return Math.min(safeMax, safeBase * (2 ** safeAttempt));
     }
 
+    function formatSceneBlockedLabel(reason) {
+      switch (reason) {
+        case "screen_locked":
+          return "锁屏/屏保";
+        case "system_dialog":
+          return "系统认证弹窗";
+        case "fullscreen_app":
+          return "全屏应用";
+        case "meeting_app":
+          return "会议/录屏";
+        case "quiet_hours":
+          return "免打扰时段";
+        default:
+          return "场景不宜打扰";
+      }
+    }
+
+    function formatSceneGuardText(sceneGuard) {
+      if (!sceneGuard || typeof sceneGuard !== "object") return "";
+      if (sceneGuard.allowed !== false) return "";
+      return `🔇 场景暂避中：${formatSceneBlockedLabel(sceneGuard.blockedReason)}`;
+    }
+
+    const QUIET_HOURS_PRESETS = [
+      { start: "22:30", end: "08:00" },
+      { start: "23:00", end: "07:00" },
+      { start: "12:00", end: "14:00" },
+    ];
+
+    function isValidHHMM(value) {
+      return typeof value === "string" && /^([01]\d|2[0-3]):([0-5]\d)$/.test(value);
+    }
+
     // =========================================================================
     // 原生样式注入
     // =========================================================================
@@ -156,6 +189,34 @@ window.__ModuleLoader__.load({
           border-color: rgba(139, 92, 246, 0.48);
           background: rgba(139, 92, 246, 0.12);
           color: #8b5cf6;
+        }
+        .dsh-fs-pin-btn[data-tone="deferred"] {
+          border-color: rgba(100, 116, 139, 0.55);
+          background: rgba(100, 116, 139, 0.14);
+          color: #64748b;
+        }
+        .dsh-fs-scene-note {
+          font-size: 12px;
+          padding: 6px 10px;
+          border-radius: 8px;
+          border: 1px solid rgba(100, 116, 139, 0.4);
+          background: rgba(100, 116, 139, 0.12);
+          color: var(--dsw-alias-label-secondary, inherit);
+        }
+        .dsh-fs-section-title {
+          font-size: 12px;
+          font-weight: 600;
+          color: var(--dsw-alias-label-primary, inherit);
+          margin-top: 4px;
+        }
+        .dsh-fs-time-input {
+          height: 24px;
+          padding: 0 6px;
+          border-radius: 6px;
+          border: 1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.28));
+          background: transparent;
+          color: var(--dsw-alias-label-primary, inherit);
+          font-size: 12px;
         }
 
         .dsh-fs-overlay-root {
@@ -375,6 +436,7 @@ window.__ModuleLoader__.load({
       let state = {
         snapshot: null,
         bridge: null,
+        sceneGuard: null,
         toast: null,
         loading: false,
         transport: "idle", // "sse" | "polling" | "idle"
@@ -501,6 +563,7 @@ window.__ModuleLoader__.load({
 
         const nextSnap = data.state || state.snapshot;
         const nextBridge = data.bridge !== undefined ? data.bridge : state.bridge;
+        const nextSceneGuard = data.sceneGuard !== undefined ? data.sceneGuard : state.sceneGuard;
         const nextActiveId = nextSnap?.activeSummonedSessionId || null;
 
         if (shouldAutoOpenSummonedSession(prevActiveId, nextActiveId)) {
@@ -515,6 +578,7 @@ window.__ModuleLoader__.load({
           ...state,
           snapshot: nextSnap,
           bridge: nextBridge,
+          sceneGuard: nextSceneGuard,
           lastVersion,
         };
         notify();
@@ -785,9 +849,18 @@ window.__ModuleLoader__.load({
         if (!sid) return null;
 
         const pinnedItem = snap.snapshot?.pinnedSessions?.find((s) => s.sessionId === sid) || null;
-        const badge = pinnedItem
-          ? formatPhaseBadge(pinnedItem.phase, pinnedItem.snoozeRemainingMs)
-          : { label: "督办", tone: "idle", icon: "📌" };
+        const isDeferred = Boolean(
+          pinnedItem && pinnedItem.phase === "waiting_idle" && pinnedItem.deferredReason,
+        );
+        const badge = isDeferred
+          ? {
+              label: `场景暂避中：${formatSceneBlockedLabel(pinnedItem.deferredReason)}`,
+              tone: "deferred",
+              icon: "🔇",
+            }
+          : pinnedItem
+            ? formatPhaseBadge(pinnedItem.phase, pinnedItem.snoozeRemainingMs)
+            : { label: "督办", tone: "idle", icon: "📌" };
 
         const handleClick = () => {
           let title = "";
@@ -810,9 +883,11 @@ window.__ModuleLoader__.load({
             type: "button",
             className: "dsh-fs-pin-btn",
             "data-tone": badge.tone,
-            title: pinnedItem
-              ? "点击取消当前线程的督办护航"
-              : "开启督办护航：完工或等待审批时自动弹至主屏",
+            title: isDeferred
+              ? `${pinnedItem.deferredDetail || "当前场景不宜打扰"}；场景解除后将自动补呈报。点击可取消督办`
+              : pinnedItem
+                ? "点击取消当前线程的督办护航"
+                : "开启督办护航：完工或等待审批时自动弹至主屏",
             onClick: handleClick,
           },
           h("span", null, badge.icon),
@@ -1014,6 +1089,40 @@ window.__ModuleLoader__.load({
               ? "兜底轮询"
               : "待机";
 
+        const sceneGuardText = formatSceneGuardText(snap.sceneGuard);
+        const quietStart = isValidHHMM(cfg.quietHoursStart) ? cfg.quietHoursStart : "22:30";
+        const quietEnd = isValidHHMM(cfg.quietHoursEnd) ? cfg.quietHoursEnd : "08:00";
+
+        const renderToggleRow = (label, key, value) =>
+          h(
+            "div",
+            { className: "dsh-fs-row" },
+            h("span", null, label),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "dsh-fs-seg-btn",
+                "data-active": String(Boolean(value)),
+                onClick: () => void store.postConfig({ [key]: !value }),
+              },
+              value ? "开启" : "关闭",
+            ),
+          );
+
+        const renderTimeInput = (key, value) =>
+          h("input", {
+            type: "time",
+            className: "dsh-fs-time-input",
+            value,
+            onChange: (evt) => {
+              const next = String(evt?.target?.value || "").slice(0, 5);
+              if (isValidHHMM(next) && next !== value) {
+                void store.postConfig({ [key]: next });
+              }
+            },
+          });
+
         return h(
           "div",
           { className: "dsh-fs-settings-card" },
@@ -1140,6 +1249,53 @@ window.__ModuleLoader__.load({
               h("span", null, `通道：${transportText}`),
               snap.lastVersion ? h("span", null, `状态版本：v${snap.lastVersion}`) : null,
             ),
+            h("div", { className: "dsh-fs-section-title" }, "防社死智能避让"),
+            sceneGuardText
+              ? h(
+                  "div",
+                  { className: "dsh-fs-scene-note" },
+                  `${sceneGuardText}（${snap.sceneGuard?.detail || "场景解除后自动补呈报"}）`,
+                )
+              : null,
+            renderToggleRow("锁屏 / 系统认证弹窗时避让", "avoidWhenLocked", cfg.avoidWhenLocked !== false),
+            renderToggleRow("全屏应用运行时避让", "avoidWhenFullscreen", cfg.avoidWhenFullscreen !== false),
+            renderToggleRow("会议 / 录屏软件运行时避让", "avoidMeetingApps", cfg.avoidMeetingApps !== false),
+            renderToggleRow("免打扰时段", "quietHoursEnabled", cfg.quietHoursEnabled === true),
+            cfg.quietHoursEnabled === true
+              ? h(
+                  "div",
+                  { className: "dsh-fs-row" },
+                  h(
+                    "div",
+                    { className: "dsh-fs-seg" },
+                    QUIET_HOURS_PRESETS.map((preset) =>
+                      h(
+                        "button",
+                        {
+                          key: `${preset.start}-${preset.end}`,
+                          type: "button",
+                          className: "dsh-fs-seg-btn",
+                          "data-active": String(quietStart === preset.start && quietEnd === preset.end),
+                          onClick: () =>
+                            void store.postConfig({
+                              quietHoursStart: preset.start,
+                              quietHoursEnd: preset.end,
+                            }),
+                        },
+                        `${preset.start}–${preset.end}`,
+                      ),
+                    ),
+                  ),
+                  h(
+                    "div",
+                    { className: "dsh-fs-seg" },
+                    h("span", null, "自定义"),
+                    renderTimeInput("quietHoursStart", quietStart),
+                    h("span", null, "至"),
+                    renderTimeInput("quietHoursEnd", quietEnd),
+                  ),
+                )
+              : null,
             h(
               "div",
               { className: "dsh-fs-row" },
@@ -1258,6 +1414,8 @@ window.__ModuleLoader__.load({
     exports.shouldAutoOpenSummonedSession = shouldAutoOpenSummonedSession;
     exports.shouldApplyVersion = shouldApplyVersion;
     exports.computeReconnectDelayMs = computeReconnectDelayMs;
+    exports.formatSceneBlockedLabel = formatSceneBlockedLabel;
+    exports.formatSceneGuardText = formatSceneGuardText;
 
     return module.exports;
   },

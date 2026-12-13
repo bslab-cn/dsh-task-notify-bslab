@@ -12,6 +12,7 @@ import {
   normalizeConfig,
 } from "./lib/state-machine.js";
 import { createWindowBridge } from "./lib/window-bridge.js";
+import { evaluateSceneGuard } from "./lib/scene-guard.js";
 
 export const name = "dsh-focus-summon";
 export const inject = [];
@@ -231,6 +232,8 @@ export function createFocusSummonController(ctx, options = {}) {
   let pendingReturnTimer = null;
   let cachedBridgeStatus = null;
   let cachedBridgeAt = 0;
+  /** @type {{ allowed: boolean, blockedReason: string | null, detail: string, checkedAt: number, scene: any } | null} */
+  let lastSceneDecision = null;
 
   // 实时事件流（SSE）与单调版本号状态
   let stateVersion = 1;
@@ -380,7 +383,18 @@ export function createFocusSummonController(ctx, options = {}) {
       state: sm.getSnapshot(now),
       bridge: bridgeStatus,
       pendingWork: sm.hasPendingWork(now),
+      sceneGuard: lastSceneDecision,
     };
+  }
+
+  // 仅当“是否暂避及原因”真正变化时才视为变更；无数据与放行等价，避免空转 tick 产生多余广播
+  function sceneBlockKey(decision) {
+    if (!decision || decision.allowed !== false) return null;
+    return `${decision.blockedReason || ""}|${decision.detail || ""}`;
+  }
+
+  function isSceneDecisionChanged(prev, next) {
+    return sceneBlockKey(prev) !== sceneBlockKey(next);
   }
 
   function formatSseEvent(eventName, payload, id) {
@@ -528,7 +542,9 @@ export function createFocusSummonController(ctx, options = {}) {
         a.sessionId !== b.sessionId ||
         a.phase !== b.phase ||
         Boolean(a.previewActive) !== Boolean(b.previewActive) ||
-        a.triggerReason !== b.triggerReason
+        a.triggerReason !== b.triggerReason ||
+        (a.deferredReason ?? null) !== (b.deferredReason ?? null) ||
+        (a.deferredDetail ?? null) !== (b.deferredDetail ?? null)
       ) {
         return true;
       }
@@ -620,6 +636,7 @@ export function createFocusSummonController(ctx, options = {}) {
   async function runSchedulerTick() {
     if (disposed || tickRunning) return;
     tickRunning = true;
+    let sceneChanged = false;
     try {
       const cfg = sm.getConfig();
       if (!cfg.enabled) {
@@ -631,18 +648,70 @@ export function createFocusSummonController(ctx, options = {}) {
       const beforeSnap = sm.getSnapshot(tickNow);
       const work = sm.hasPendingWork(tickNow);
       let idleMs = cfg.idleGuardMs;
+      let scene = null;
+      const snoozeExpiring = work.hasSnoozed && work.nextSnoozeInMs === 0;
+      const needsSceneGuard = work.hasWaitingIdle || snoozeExpiring;
 
       if (work.hasWaitingIdle && cfg.enableNativeBridge) {
-        const probe = await bridge.idleMs();
+        let probe = null;
+        try {
+          if (typeof bridge.probeTick === "function") {
+            // 合并探针：一次子进程同时取回键鼠空闲与场景快照
+            probe = await bridge.probeTick();
+            if (!(probe && probe.ok && typeof probe.idleMs === "number") && typeof bridge.idleMs === "function") {
+              const legacy = await bridge.idleMs();
+              if (legacy && legacy.ok && typeof legacy.idleMs === "number") {
+                probe = { ...legacy, scene: probe?.scene ?? null };
+              }
+            }
+          } else if (typeof bridge.idleMs === "function") {
+            // 向后兼容：老版桥接仅提供 idleMs
+            probe = await bridge.idleMs();
+          }
+        } catch {
+          probe = null;
+        }
         if (probe && probe.ok && typeof probe.idleMs === "number") {
           idleMs = probe.idleMs;
+        }
+        if (probe && probe.scene && typeof probe.scene === "object") {
+          scene = probe.scene;
+        }
+      } else if (snoozeExpiring && cfg.enableNativeBridge && typeof bridge.probeTick === "function") {
+        // 缓刑本轮到期：只取场景快照做防社死判定，停手缓冲语义保持不变
+        try {
+          const probe = await bridge.probeTick();
+          if (probe && probe.scene && typeof probe.scene === "object") {
+            scene = probe.scene;
+          }
+        } catch {
+          scene = null;
         }
       }
 
       const evalNow = nowFn();
-      const effects = sm.evaluateTick({ idleMs, now: evalNow });
+      let sceneDecision = null;
+      if (needsSceneGuard) {
+        const decision = evaluateSceneGuard({ scene, config: cfg, now: evalNow });
+        sceneDecision = decision;
+        const nextSceneState = { ...decision, checkedAt: evalNow, scene };
+        if (isSceneDecisionChanged(lastSceneDecision, nextSceneState)) {
+          lastSceneDecision = nextSceneState;
+          sceneChanged = true;
+        } else {
+          lastSceneDecision = nextSceneState;
+        }
+      } else if (lastSceneDecision !== null) {
+        if (isSceneDecisionChanged(lastSceneDecision, null)) {
+          sceneChanged = true;
+        }
+        lastSceneDecision = null;
+      }
+
+      const effects = sm.evaluateTick({ idleMs, sceneDecision, now: evalNow });
       const afterSnap = sm.getSnapshot(evalNow);
-      const mutated = effects.length > 0 || didTickMutateSnapshot(beforeSnap, afterSnap);
+      const mutated =
+        effects.length > 0 || sceneChanged || didTickMutateSnapshot(beforeSnap, afterSnap);
 
       if (mutated) {
         bumpStateVersion();
@@ -1336,6 +1405,7 @@ export function createFocusSummonController(ctx, options = {}) {
     schedulePersist,
     flushPersistSync,
     getPersistenceStats,
+    getSceneGuardState: () => lastSceneDecision,
   };
 }
 

@@ -89,6 +89,21 @@ function buildMarkedPatchBlock() {
     "    summonWidthRatio: 0.72",
     "    summonHeightRatio: 0.86",
     "    enableNativeBridge: true",
+    "    avoidWhenLocked: true",
+    "    avoidWhenFullscreen: true",
+    "    avoidMeetingApps: true",
+    "    blockedAppPatterns:",
+    '      - "us.zoom.xos"',
+    '      - "com.tencent.meeting"',
+    '      - "wemeet"',
+    '      - "com.microsoft.teams"',
+    '      - "com.cisco.webex"',
+    '      - "com.obsproject.obs-studio"',
+    '      - "com.loom.desktop"',
+    '      - "com.apple.facetime"',
+    "    quietHoursEnabled: false",
+    '    quietHoursStart: "22:30"',
+    '    quietHoursEnd: "08:00"',
   ].join("\n");
   return `${BEGIN_MARKER}\n${body}\n${END_MARKER}`;
 }

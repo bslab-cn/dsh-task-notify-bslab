@@ -69,6 +69,28 @@ enum FocusSummonBridgeCLI {
             ])
             return 0
 
+        case "probe-tick":
+            // 合并探针：一次子进程同时返回键鼠空闲与防社死场景快照
+            let idle = queryIdleMetrics()
+            let dshPid = lightweightDSHPid(preferredPid: opts.targetPid)
+            emitJSON([
+                "ok": true,
+                "idleMs": idle.idleMs,
+                "keyboardIdleMs": idle.keyboardIdleMs,
+                "mouseIdleMs": idle.mouseIdleMs,
+                "anyIdleMs": idle.anyIdleMs,
+                "scene": querySceneSnapshot(dshPid: dshPid)
+            ])
+            return 0
+
+        case "scene-check":
+            let dshPid = lightweightDSHPid(preferredPid: opts.targetPid)
+            emitJSON([
+                "ok": true,
+                "scene": querySceneSnapshot(dshPid: dshPid)
+            ])
+            return 0
+
         case "request-accessibility":
             let trusted = checkAccessibility(prompt: true)
             if !trusted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
@@ -132,6 +154,7 @@ enum FocusSummonBridgeCLI {
             if let prev = state.previousApp {
                 payload["previousApp"] = previousAppToDict(prev)
             }
+            payload["scene"] = querySceneSnapshot(dshPid: dshApp?.processIdentifier)
             emitJSON(payload)
             return 0
 
@@ -176,9 +199,12 @@ enum FocusSummonBridgeCLI {
         }
 
         var state = loadState(path: opts.stateFile)
-        // 记录前序前台应用（绝不把 DSH 自身误存为前序应用）
+        // 记录前序前台应用：绝不把 DSH 自身或系统代理/认证进程误存为前序应用，
+        // 命中时保留已有的合法 previousApp 不覆盖
         if let front = NSWorkspace.shared.frontmostApplication,
-           front.processIdentifier != dshApp.processIdentifier {
+           front.processIdentifier != dshApp.processIdentifier,
+           !isSystemAgent(bundleId: front.bundleIdentifier),
+           !isDSHCandidate(front) {
             state.previousApp = PreviousAppRecord(
                 pid: front.processIdentifier,
                 bundleId: front.bundleIdentifier,
@@ -594,19 +620,207 @@ enum FocusSummonBridgeCLI {
             return exact
         }
 
-        let candidates = apps.filter { app in
-            guard !app.isTerminated, app.activationPolicy == .regular else { return false }
-            let bid = (app.bundleIdentifier ?? "").lowercased()
-            let name = (app.localizedName ?? "").lowercased()
-            return bid.contains("deepseek.dsh")
-                || bid.contains("deepseek.harness")
-                || name.contains("deepseek harness")
-        }
+        let candidates = apps.filter { isDSHCandidate($0) }
 
         if let withWin = candidates.first(where: { primaryAXWindow(of: $0.processIdentifier) != nil }) {
             return withWin
         }
         return candidates.first
+    }
+
+    static func isDSHCandidate(_ app: NSRunningApplication) -> Bool {
+        guard !app.isTerminated, app.activationPolicy == .regular else { return false }
+        let bid = (app.bundleIdentifier ?? "").lowercased()
+        let name = (app.localizedName ?? "").lowercased()
+        return bid.contains("deepseek.dsh")
+            || bid.contains("deepseek.harness")
+            || name.contains("deepseek harness")
+    }
+
+    /// 轻量定位 DSH 进程号（不读取 AX 窗口），供高频探针使用
+    static func lightweightDSHPid(preferredPid: Int32?) -> Int32? {
+        let apps = NSWorkspace.shared.runningApplications
+        if let pid = preferredPid,
+           apps.contains(where: { $0.processIdentifier == pid && !$0.isTerminated }) {
+            return pid
+        }
+        return apps.first(where: { isDSHCandidate($0) })?.processIdentifier
+    }
+
+    // MARK: - 防社死场景探测
+
+    /// 系统代理 / 认证 / 系统浮窗进程（全部小写，比较时不区分大小写）
+    static let systemAgentBundleIds: Set<String> = [
+        "com.apple.securityagent",
+        "com.apple.loginwindow",
+        "com.apple.screensaver.engine",
+        "com.apple.notificationcenterui",
+        "com.apple.spotlight",
+        "com.apple.usernotificationcenter",
+        "com.apple.controlcenter",
+        "com.apple.windowmanager"
+    ]
+
+    /// 常见会议 / 录屏软件特征关键词（keynote 仅在前台全屏演示时单独判定）
+    static let meetingKeywords: [String] = [
+        "zoom",
+        "tencent.meeting",
+        "wemeet",
+        "teams",
+        "webex",
+        "obsproject",
+        "loom",
+        "facetime"
+    ]
+
+    static func isSystemAgent(bundleId: String?) -> Bool {
+        guard let raw = bundleId else { return false }
+        let bid = raw.lowercased()
+        if bid.isEmpty { return false }
+        return systemAgentBundleIds.contains(bid)
+    }
+
+    static func isTruthyFlag(_ value: Any?) -> Bool {
+        guard let v = value else { return false }
+        if let num = v as? NSNumber { return num.intValue == 1 }
+        if let flag = v as? Bool { return flag }
+        return false
+    }
+
+    static func querySessionLocked() -> Bool {
+        guard let raw = CGSessionCopyCurrentDictionary() else { return false }
+        let dict = raw as NSDictionary
+        if isTruthyFlag(dict["CGSSessionScreenIsLocked"]) {
+            return true
+        }
+        for key in ["kCGSessionOnConsoleKey", "kCGSSessionOnConsoleKey"] {
+            if let num = dict[key] as? NSNumber, num.intValue == 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func rectCoversScreen(_ rect: CGRect) -> Bool {
+        let primaryHeight = coordinateOriginHeight()
+        guard primaryHeight > 0,
+              rect.width > 0, rect.height > 0,
+              let screen = screenContaining(rect: rect, primaryHeight: primaryHeight) else {
+            return false
+        }
+        let full = fullQuartzRect(of: screen, primaryHeight: primaryHeight)
+        let tolerance: CGFloat = 4
+        // 必须完整覆盖所在屏幕（含顶部菜单栏区域），普通最大化窗口不会命中
+        return rect.minX <= full.minX + tolerance
+            && rect.minY <= full.minY + tolerance
+            && rect.maxX >= full.maxX - tolerance
+            && rect.maxY >= full.maxY - tolerance
+    }
+
+    static func isAppFullscreen(pid: Int32) -> Bool {
+        let appElem = AXUIElementCreateApplication(pid)
+        // 防止前台应用卡死拖慢探针
+        AXUIElementSetMessagingTimeout(appElem, 0.5)
+        var windows: [AXUIElement] = []
+        for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElem, attr as CFString, &ref) == .success,
+               let value = ref,
+               CFGetTypeID(value) == AXUIElementGetTypeID() {
+                windows.append(value as! AXUIElement)
+            }
+        }
+        for win in windows {
+            var fsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fsRef) == .success,
+               let isFull = fsRef as? Bool, isFull {
+                return true
+            }
+            if let rect = readAXRect(win), rectCoversScreen(rect) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 场景快照：只返回判定所需的最小信息，不泄露用户全部进程列表
+    static func querySceneSnapshot(dshPid: Int32?) -> [String: Any] {
+        let screenLocked = querySessionLocked()
+        let apps = NSWorkspace.shared.runningApplications
+
+        let screensaverActive = apps.contains { app in
+            guard !app.isTerminated else { return false }
+            let bid = (app.bundleIdentifier ?? "").lowercased()
+            let name = app.localizedName ?? ""
+            let exe = app.executableURL?.lastPathComponent ?? ""
+            return bid == "com.apple.screensaver.engine"
+                || name.contains("ScreenSaverEngine")
+                || exe.contains("ScreenSaverEngine")
+        }
+
+        let front = NSWorkspace.shared.frontmostApplication
+        var frontmostApp: Any = NSNull()
+        var frontIsAgent = false
+        var frontIsFullscreen = false
+        var frontPid: Int32 = -1
+
+        if let f = front {
+            frontPid = f.processIdentifier
+            frontmostApp = [
+                "pid": Int(f.processIdentifier),
+                "bundleId": f.bundleIdentifier ?? "",
+                "name": f.localizedName ?? ""
+            ] as [String: Any]
+            frontIsAgent = isSystemAgent(bundleId: f.bundleIdentifier)
+
+            var isDSH = isDSHCandidate(f)
+            if let d = dshPid, f.processIdentifier == d {
+                isDSH = true
+            }
+            let isFinder = (f.bundleIdentifier ?? "").lowercased() == "com.apple.finder"
+            if !isDSH && !isFinder && AXIsProcessTrusted() {
+                frontIsFullscreen = isAppFullscreen(pid: f.processIdentifier)
+            }
+        }
+
+        var meetingApps: [[String: Any]] = []
+        var seenKeys = Set<String>()
+        for app in apps where !app.isTerminated {
+            if let d = dshPid, app.processIdentifier == d { continue }
+            let rawBid = app.bundleIdentifier ?? ""
+            let rawName = app.localizedName ?? ""
+            let bid = rawBid.lowercased()
+            let name = rawName.lowercased()
+            if bid.isEmpty && name.isEmpty { continue }
+
+            let isFront = app.processIdentifier == frontPid
+            var matched = meetingKeywords.contains { kw in bid.contains(kw) || name.contains(kw) }
+            if !matched && (bid.contains("keynote") || name.contains("keynote")) {
+                // Keynote 仅在前台全屏时视为演示中
+                matched = isFront && frontIsFullscreen
+            }
+            guard matched else { continue }
+
+            let dedupeKey = bid.isEmpty ? name : bid
+            if seenKeys.contains(dedupeKey) { continue }
+            seenKeys.insert(dedupeKey)
+            meetingApps.append([
+                "bundleId": rawBid,
+                "name": rawName,
+                "isFrontmost": isFront
+            ])
+            if meetingApps.count >= 12 { break }
+        }
+
+        return [
+            "screenLocked": screenLocked,
+            "screensaverActive": screensaverActive,
+            "frontmostApp": frontmostApp,
+            "frontmostIsSystemAgent": frontIsAgent,
+            "frontmostIsFullscreen": frontIsFullscreen,
+            "runningMeetingApps": meetingApps,
+            "runningAppHints": meetingApps
+        ]
     }
 
     static func primaryAXWindow(of pid: Int32) -> AXUIElement? {
