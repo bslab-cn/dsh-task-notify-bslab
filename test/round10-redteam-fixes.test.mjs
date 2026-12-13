@@ -1240,3 +1240,662 @@ test("N05｜doctor 诊断报告 metricsSummary 彻底剥离真实 sessionId、�
   assert.equal(report.metricsSummary.topSnoozedSessions, undefined, "白名单脱敏后应移除 topSnoozedSessions 明细");
   assert.equal(report.metricsSummary.totals.snoozed, 1, "汇总指标应完整保留");
 });
+
+// =========================================================================
+// 红队第 2 轮深度攻防新增回归（B01~B12 + N04~N08 全量边界清零）
+// =========================================================================
+
+test("B01 补强｜probeFailed=true 携带空 scene:{} 仍保守拦截；探测期间缓刑到期绝不无探测裸奔拉窗", async () => {
+  const { evaluateSceneGuard } = await import("../lib/scene-guard.js");
+  const blockedRes = evaluateSceneGuard({
+    scene: {},
+    config: { avoidMeetingApps: true },
+    now: Date.now(),
+    probeFailed: true,
+  });
+  assert.equal(blockedRes.allowed, false);
+  assert.equal(blockedRes.blockedReason, "probe_failed");
+
+  // 探测期间缓刑刚好到期：在未执行物理场景探测的 tick 中绝不直接拉窗
+  let now = 1_700_000_000_000;
+  let summonCalls = 0;
+  let probeCalled = 0;
+  const bridge = {
+    async status() {
+      return { ok: true, supported: true, accessibilityTrusted: true, mode: "dual", displayCount: 2 };
+    },
+    async probeTick() {
+      probeCalled += 1;
+      // 模拟异步探测期间时间前进 5000ms，跨过原本还有 3000ms 的缓刑到期点
+      now += 5000;
+      return {
+        ok: true,
+        idleMs: 0,
+        accessibilityTrusted: true,
+        scene: { screenLocked: true },
+        window: { dshOnPrimary: false, dshIsFrontmost: false, mode: "dual", displayCount: 2 },
+      };
+    },
+    async summon() {
+      summonCalls += 1;
+      return { ok: true, mode: "dual" };
+    },
+    async returnWindow() {
+      return { ok: true };
+    },
+  };
+
+  const ctrl = createFocusSummonController({}, {
+    bridge,
+    stateFile: null,
+    now: () => now,
+    config: { idleGuardMs: 2000, snoozeMinutes: 1 },
+  });
+  try {
+    ctrl.stateMachine.pinSession("s-snooze-cross", {}, now);
+    ctrl.stateMachine.snoozeSession("s-snooze-cross", 1, now);
+    // 距离缓刑到期还有 3000ms（大于 1200ms 预热窗），此时 A 在主屏触发对账探针
+    ctrl.stateMachine.pinSession("s-active", {}, now);
+    const r = ctrl.stateMachine.summonNow("s-active", now);
+    await ctrl.handleActionRequest(
+      { method: "POST", headers: {}, body: { action: "summon", sessionId: "s-active" } },
+      createMockRes(),
+    );
+    summonCalls = 0;
+    now += 57_000; // 离 s-snooze-cross 到期还差 3000ms
+    await ctrl.runSchedulerTick(); // 探针期间时间跳 5000ms，导致 s-snooze-cross 在 evalNow 刚好到期
+    assert.ok(probeCalled >= 1);
+    assert.equal(summonCalls, 0, "未做防社死与空闲探测的 tick 中跨窗到期的缓刑绝不能直接拉窗");
+  } finally {
+    ctrl.cleanup();
+  }
+});
+
+test("B02 补强｜对账探针在途期间 A 提交、B 接管：旧探针结果绝不误解除新活跃线程 B", async () => {
+  let now = 1_700_000_000_000;
+  const probeDeferred = createDeferred();
+  let firstProbe = true;
+  const bridge = {
+    async status() {
+      return { ok: true, supported: true, accessibilityTrusted: true, mode: "dual", displayCount: 2 };
+    },
+    async probeTick() {
+      if (firstProbe) {
+        firstProbe = false;
+        return await probeDeferred.promise;
+      }
+      return {
+        ok: true,
+        idleMs: 5000,
+        accessibilityTrusted: true,
+        scene: {},
+        window: { dshOnPrimary: true, dshIsFrontmost: true, mode: "dual", displayCount: 2 },
+      };
+    },
+    async summon() {
+      return { ok: true, mode: "dual" };
+    },
+    async returnWindow() {
+      return { ok: true };
+    },
+  };
+
+  const ctrl = createFocusSummonController({}, {
+    bridge,
+    stateFile: null,
+    now: () => now,
+    config: { summonGraceMs: 1000, autoReturnDelayMs: 0 },
+  });
+  try {
+    ctrl.stateMachine.pinSession("A", {}, now);
+    ctrl.stateMachine.pinSession("B", {}, now);
+    await ctrl.handleActionRequest(
+      { method: "POST", headers: {}, body: { action: "summon", sessionId: "A" } },
+      createMockRes(),
+    );
+    now += 2000; // 过宽限期
+
+    // 启动针对 A 的对账探针（尚未返回）
+    const tickP = ctrl.runSchedulerTick();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 在途期间：A 被提交解除，B 立即被拉起接管主屏
+    ctrl.onSessionEvent({ header: { id: "A" } }, USER_MSG);
+    ctrl.onSessionEvent(
+      { header: { id: "B" } },
+      { type: "tool/call", data: { name: "ask_user", callId: "q-b", arguments: { question: "确认？" } } },
+    );
+    await ctrl.handleActionRequest(
+      { method: "POST", headers: {}, body: { action: "summon", sessionId: "B" } },
+      createMockRes(),
+    );
+    assert.equal(ctrl.stateMachine.getSnapshot(now).activeSummonedSessionId, "B");
+
+    // 迟到的旧探针返回“窗口在副屏”——必须识别到活跃线程已换为 B 并作废
+    probeDeferred.resolve({
+      ok: true,
+      idleMs: 5000,
+      accessibilityTrusted: true,
+      scene: {},
+      window: {
+        dshRunning: true,
+        dshHasWindow: true,
+        dshOnPrimary: false,
+        dshIsFrontmost: false,
+        dshHidden: false,
+        mode: "dual",
+        displayCount: 2,
+      },
+    });
+    await tickP;
+    assert.equal(ctrl.stateMachine.getSessionPhase("B"), "summoned", "旧探针绝不能误解除刚接管的 B");
+    assert.equal(ctrl.stateMachine.getSnapshot(now).activeSummonedSessionId, "B");
+  } finally {
+    ctrl.cleanup();
+  }
+});
+
+test("B03 & B04 补强｜已入队的旧自动退回被新线程接管作废；全局暂停后已排队自动动作全部跳过", async () => {
+  const firstOp = createDeferred();
+  let returnCalls = 0;
+  let summonCalls = 0;
+  let enabled = true;
+
+  const bridge = {
+    async summon() {
+      summonCalls += 1;
+      if (summonCalls === 1) await firstOp.promise;
+      return { ok: true };
+    },
+    async returnWindow() {
+      returnCalls += 1;
+      return { ok: true };
+    },
+  };
+
+  const ops = createWindowOpsCoordinator({
+    bridge,
+    getConfig: () => ({
+      enabled,
+      enableNativeBridge: true,
+      summonWidthRatio: 0.72,
+      summonHeightRatio: 0.86,
+      warpCursor: false,
+    }),
+    nowFn: () => Date.now(),
+    isDisposed: () => false,
+  });
+
+  // 1. 先用一个在途 summon 占住队列，把 A 的自动退回压入队列等待
+  const pBlock = ops.runEffects([{ type: "summon_window", sessionId: "A", manual: false }]);
+  const pOldAutoReturn = ops.runEffects([
+    { type: "return_window", sessionId: "A", delayMs: 0, reason: "submitted" },
+  ]);
+  // 此时 B 以 focus_session 接管主屏 -> 必须立即作废已在队列里排队的 A 的自动退回
+  await ops.runEffects([{ type: "focus_session", sessionId: "B", reason: "already_on_primary" }]);
+  firstOp.resolve();
+  await Promise.all([pBlock, pOldAutoReturn]);
+  assert.equal(returnCalls, 0, "B 接管主屏后，已入队的旧自动退回绝不能执行");
+
+  // 2. 全局暂停后，排队的自动拉窗与自动退回均不得触发底层桥
+  const secondBlock = createDeferred();
+  summonCalls = 0;
+  returnCalls = 0;
+  const bridge2 = {
+    async summon() {
+      summonCalls += 1;
+      if (summonCalls === 1) await secondBlock.promise;
+      return { ok: true };
+    },
+    async returnWindow() {
+      returnCalls += 1;
+      return { ok: true };
+    },
+  };
+  enabled = true;
+  const ops2 = createWindowOpsCoordinator({
+    bridge: bridge2,
+    getConfig: () => ({
+      enabled,
+      enableNativeBridge: true,
+      summonWidthRatio: 0.72,
+      summonHeightRatio: 0.86,
+      warpCursor: false,
+    }),
+    nowFn: () => Date.now(),
+    isDisposed: () => false,
+  });
+
+  const p1 = ops2.executeSummonWindow({ manual: true }); // 占住队列
+  const pQueuedAutoReturn = ops2.executeReturnWindow({ manual: false, auto: true });
+  const pQueuedAutoSummon = ops2.executeSummonWindow({ manual: false });
+  enabled = false;
+  ops2.onGlobalPause();
+  secondBlock.resolve();
+  const [, rRet, rSum] = await Promise.all([p1, pQueuedAutoReturn, pQueuedAutoSummon]);
+  assert.equal(rRet.skipped, true);
+  assert.equal(rSum.skipped, true);
+  assert.equal(returnCalls, 0, "全局暂停后排队的自动退回绝不能执行");
+  assert.equal(summonCalls, 1, "全局暂停后排队的自动拉窗绝不能执行");
+});
+
+test("B05 & N06 补强｜HUD show 下发 waitingSince、旧轮次点击被拒、HTTP 缓刑立即藏 HUD、stdout 报错主动回收子进程", async () => {
+  const sentCommands = [];
+  let killCalls = 0;
+  const fakeChild = new EventEmitter();
+  fakeChild.killed = false;
+  fakeChild.exitCode = null;
+  fakeChild.stdout = new EventEmitter();
+  fakeChild.stdin = new Writable({
+    write(chunk, _enc, cb) {
+      sentCommands.push(JSON.parse(String(chunk).trim()));
+      cb();
+    },
+  });
+  fakeChild.kill = () => {
+    killCalls += 1;
+    fakeChild.killed = true;
+  };
+
+  const receivedActions = [];
+  const hud = createPreviewHudController({
+    platform: "darwin",
+    existsSyncImpl: () => true,
+    spawnImpl: () => fakeChild,
+    onAction: (a) => receivedActions.push(a),
+  });
+
+  try {
+    hud.show({ sessionId: "h-ws", title: "轮次1", remainingMs: 1000, totalMs: 2000, waitingSince: 111 });
+    assert.equal(sentCommands.at(-1).waitingSince, 111, "下发给原生 HUD 的 show JSON 必须携带 waitingSince");
+
+    // 刷新到新轮次 222，此时原生迟到回传旧轮次 111 的点击
+    hud.show({ sessionId: "h-ws", title: "轮次2", remainingMs: 1000, totalMs: 2000, waitingSince: 222 });
+    fakeChild.stdout.emit(
+      "data",
+      `${JSON.stringify({ event: "action", action: "summon", sessionId: "h-ws", waitingSince: 111 })}\n`,
+    );
+    assert.equal(receivedActions.at(-1).waitingSince, 111, "绝不能用本地最新值 222 覆盖原生回传的旧 waitingSince 111");
+
+    // N06：stdout 报错时必须主动终止仍存活的子进程
+    fakeChild.stdout.emit("error", new Error("broken pipe"));
+    assert.equal(killCalls, 1, "stdout 管道报错时必须主动 kill 清理残余子进程");
+  } finally {
+    hud.dispose();
+  }
+
+  // HTTP 缓刑后立刻同步隐藏 HUD
+  const hudOps = [];
+  const mockHud = {
+    show(p) { hudOps.push(["show", p]); return true; },
+    hide(o) { hudOps.push(["hide", o]); return true; },
+    getStatus() { return { supported: true, running: true }; },
+    setActionHandler() {},
+    dispose() {},
+  };
+  const ctrl = createFocusSummonController({}, {
+    bridge: {
+      async status() { return { ok: true, supported: true, accessibilityTrusted: true, mode: "dual", displayCount: 2 }; },
+      async probeTick() { return { ok: true, idleMs: 100, accessibilityTrusted: true, scene: {}, window: { dshOnPrimary: false, mode: "dual", displayCount: 2 } }; },
+      async summon() { return { ok: true }; },
+      async returnWindow() { return { ok: true }; },
+    },
+    previewHud: mockHud,
+    stateFile: null,
+  });
+  try {
+    ctrl.stateMachine.pinSession("http-snz", {}, 1000);
+    ctrl.onSessionEvent({ header: { id: "http-snz" } }, TURN_END);
+    await ctrl.runSchedulerTick();
+    assert.equal(hudOps.at(-1)[0], "show");
+
+    const snzRes = createMockRes();
+    await ctrl.handleActionRequest(
+      { method: "POST", headers: {}, body: { action: "snooze", sessionId: "http-snz", minutes: 5 } },
+      snzRes,
+    );
+    assert.equal(snzRes.statusCode, 200);
+    assert.equal(hudOps.at(-1)[0], "hide", "HTTP 缓刑清空预告后必须立即隐藏原生 HUD");
+  } finally {
+    ctrl.cleanup();
+  }
+});
+
+test("B08 & B09 补强｜所有动作响应均携带 instanceId；SSE 慢客户端超时真正 destroy() 底层流释放滞留缓冲", async () => {
+  const ctrl = createFocusSummonController({}, {
+    bridge: {
+      async status() { return { ok: true, supported: true, accessibilityTrusted: true, mode: "dual", displayCount: 2 }; },
+      async summon() { return { ok: true }; },
+      async returnWindow() { return { ok: true }; },
+      resetCircuit() { return { state: "closed" }; },
+    },
+    stateFile: null,
+  });
+  try {
+    const expectedId = ctrl.getInstanceId();
+    for (const action of ["cancelReturn", "resetBridge", "resetMetrics", "testSummon", "testReturn"]) {
+      const res = createMockRes();
+      await ctrl.handleActionRequest({ method: "POST", headers: {}, body: { action } }, res);
+      assert.equal(res.json().instanceId, expectedId, `动作 ${action} 响应必须携带 instanceId`);
+    }
+    const docRes = createMockRes();
+    await ctrl.handleDoctorRequest({ method: "GET", headers: {} }, docRes);
+    assert.equal(docRes.json().instanceId, expectedId, "doctor 响应必须携带 instanceId");
+  } finally {
+    ctrl.cleanup();
+  }
+
+  // B09 真实 Node Writable 阻塞流验证：超时后 destroyed === true
+  const hub = createSseHub({
+    throttleMs: 0,
+    heartbeatMs: 50,
+    drainTimeoutMs: 50,
+    buildPayload: () => ({ ok: true, version: 1, pad: "x".repeat(256) }),
+  });
+  const blockedStream = new Writable({
+    highWaterMark: 32,
+    write(_chunk, _enc, _cb) {
+      // 故意永不回调 cb，制造真实 Node Writable 缓冲区满载背压
+    },
+  });
+  blockedStream.headersSent = false;
+  blockedStream.writeHead = () => { blockedStream.headersSent = true; };
+  blockedStream.flushHeaders = () => {};
+  const req = new EventEmitter();
+
+  try {
+    hub.handleConnect(req, blockedStream);
+    assert.equal(hub.getStats().drainingClients, 1);
+    await new Promise((r) => setTimeout(r, 95));
+    assert.equal(blockedStream.destroyed, true, "慢客户端超时后必须彻底 destroy() 底层阻塞流");
+    assert.equal(hub.getStats().activeClients, 0);
+  } finally {
+    hub.closeAll();
+  }
+});
+
+test("B10 补强｜无 package.json 时软链指向其他实例绝不误删他人配置；'a: b\\n' 往返 100% 字节保真", () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dsh-fs-b10-ext-"));
+  const otherDir = mkdtempSync(path.join(os.tmpdir(), "dsh-fs-other2-"));
+  try {
+    // 1. 缺少 package.json 但软链指向其他实例 -> 卸载必须零改动 cordis.patch.yml
+    const pNoPkg = path.join(tmpDir, "no-pkg");
+    mkdirSync(path.join(pNoPkg, "node_modules"), { recursive: true });
+    symlinkSync(otherDir, path.join(pNoPkg, "node_modules", "dsh-focus-summon"), "dir");
+    const otherYaml = "# >>> dsh-focus-summon begin >>>\n- id: focus-summon\n# <<< dsh-focus-summon end <<<\n";
+    writeFileSync(path.join(pNoPkg, "cordis.patch.yml"), otherYaml, "utf8");
+
+    uninstallFromProfile({ profileDir: pNoPkg });
+    assert.equal(readFileSync(path.join(pNoPkg, "cordis.patch.yml"), "utf8"), otherYaml);
+    assert.equal(readlinkSync(path.join(pNoPkg, "node_modules", "dsh-focus-summon")), otherDir);
+
+    // 2. 原 YAML 为 "a: b\n" 时安装再卸载，逐字节保持 "a: b\n"
+    const pExact = path.join(tmpDir, "exact-nl");
+    mkdirSync(pExact, { recursive: true });
+    writeFileSync(path.join(pExact, "package.json"), JSON.stringify({ name: "p", dependencies: {} }), "utf8");
+    writeFileSync(path.join(pExact, "cordis.patch.yml"), "a: b\n", "utf8");
+    installToProfile({ profileDir: pExact });
+    uninstallFromProfile({ profileDir: pExact });
+    assert.equal(readFileSync(path.join(pExact, "cordis.patch.yml"), "utf8"), "a: b\n");
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+    rmSync(otherDir, { recursive: true, force: true });
+  }
+});
+
+test("B11｜永久错误 accessibility_not_trusted 进入稳定降级态，连续 4 次调度仅拉窗 1 次且 0 次误切 openSession", async () => {
+  let now = 1_700_000_000_000;
+  let summonCalls = 0;
+  const openCalls = [];
+
+  const bridge = {
+    async status() {
+      return { ok: false, supported: true, accessibilityTrusted: false, mode: "dual", displayCount: 2 };
+    },
+    async probeTick() {
+      return {
+        ok: true,
+        idleMs: 5000,
+        accessibilityTrusted: false,
+        scene: {},
+        window: { dshOnPrimary: false, dshIsFrontmost: false, accessibilityTrusted: false, mode: "dual", displayCount: 2 },
+      };
+    },
+    async summon() {
+      summonCalls += 1;
+      return { ok: false, error: "accessibility_not_trusted", accessibilityTrusted: false };
+    },
+    async returnWindow() {
+      return { ok: true };
+    },
+  };
+
+  const ctrl = createFocusSummonController({}, { bridge, stateFile: null, now: () => now, sseThrottleMs: 0 });
+  const client = await loadClientModule();
+  const sseFrames = [];
+  const fakeSseRes = {
+    headersSent: false,
+    writableEnded: false,
+    destroyed: false,
+    writeHead() { this.headersSent = true; },
+    flushHeaders() {},
+    write(chunk) {
+      const line = String(chunk).split("\n").find((l) => l.startsWith("data: "));
+      if (line) sseFrames.push(JSON.parse(line.slice(6)));
+      return true;
+    },
+    end() { this.writableEnded = true; },
+    on() {},
+    off() {},
+  };
+  const fakeSseReq = { on() {}, off() {} };
+
+  const store = client.createClientStore(
+    { get: (k) => (k === "uiWorkspace" ? { openSession: (id) => openCalls.push(id) } : undefined) },
+    { EventSource: null, fetch: async () => ({ ok: true, async json() { return sseFrames.at(-1) || {}; } }) },
+  );
+
+  try {
+    await ctrl.handleEventsRequest(fakeSseReq, fakeSseRes);
+    ctrl.stateMachine.pinSession("b11-perm", { title: "权限缺失测试" }, now);
+    ctrl.onSessionEvent({ header: { id: "b11-perm" } }, TURN_END);
+
+    for (let i = 0; i < 4; i += 1) {
+      now += 400;
+      await ctrl.runSchedulerTick();
+      await store.refresh(true);
+    }
+
+    assert.equal(summonCalls, 1, "永久权限错误仅应尝试 1 次后进入稳定降级，绝不每 400ms 死循环轰炸");
+    assert.equal(openCalls.length, 0, "拉窗硬失败回滚时绝不能反复触发客户端 openSession 抢切会话");
+    const entry = ctrl.stateMachine.getSnapshot(now).pinnedSessions[0];
+    assert.equal(entry.nativeRetryBlocked, true);
+    assert.equal(entry.deferredReason, "accessibility_not_trusted");
+  } finally {
+    store.dispose();
+    ctrl.cleanup();
+  }
+});
+
+test("B12｜旧拉窗失败回调迟到返回时绑定 summonToken，绝不误回滚新一代成功的手动拉窗", async () => {
+  let now = 1_700_000_000_000;
+  const firstSummonDeferred = createDeferred();
+  let callIdx = 0;
+
+  const bridge = {
+    async status() {
+      return { ok: true, supported: true, accessibilityTrusted: true, mode: "dual", displayCount: 2 };
+    },
+    async probeTick() {
+      return {
+        ok: true,
+        idleMs: 5000,
+        accessibilityTrusted: true,
+        scene: {},
+        window: { dshOnPrimary: false, dshIsFrontmost: false, mode: "dual", displayCount: 2 },
+      };
+    },
+    async summon() {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return await firstSummonDeferred.promise;
+      }
+      return { ok: true, mode: "dual" };
+    },
+    async returnWindow() {
+      return { ok: true };
+    },
+  };
+
+  const ctrl = createFocusSummonController({}, { bridge, stateFile: null, now: () => now });
+  try {
+    ctrl.stateMachine.pinSession("b12", { title: "代际防误回滚" }, now);
+    ctrl.onSessionEvent({ header: { id: "b12" } }, TURN_END);
+
+    // 1. 第一次自动拉窗发出，原生暂未返回
+    const tickP = ctrl.runSchedulerTick();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 2. 用户退回后再手动拉起 b12（进入新一代 summonToken）
+    const pReturn = ctrl.handleActionRequest(
+      { method: "POST", headers: {}, body: { action: "return", sessionId: "b12" } },
+      createMockRes(),
+    );
+    const pManual = ctrl.handleActionRequest(
+      { method: "POST", headers: {}, body: { action: "summon", sessionId: "b12" } },
+      createMockRes(),
+    );
+
+    // 3. 第一次旧自动拉窗迟到返回超时失败；随后第二次手动拉窗真实成功
+    firstSummonDeferred.resolve({ ok: false, error: "bridge_timeout" });
+    await Promise.all([tickP, pReturn, pManual]);
+
+    assert.equal(ctrl.stateMachine.getSessionPhase("b12"), "summoned", "旧代失败回调绝不能回滚新一代成功拉起");
+    assert.equal(ctrl.stateMachine.getSnapshot(now).activeSummonedSessionId, "b12");
+  } finally {
+    ctrl.cleanup();
+  }
+});
+
+test("N04 & N05 & N07 & N08 补强｜延迟退回精确记账、合并/失败不虚增、doctor 严格白名单、审批 ID 严格匹配与卸载通知守卫", async () => {
+  // 1. N04：非零延迟退回（40ms）真实执行后 returnedAuto 精确 +1；并发合并手动拉窗仅计 1 次；失败不计
+  let now = 1_700_000_000_000;
+  let failSummon = false;
+  const bridge = {
+    async status() { return { ok: true, supported: true, accessibilityTrusted: true, mode: "dual", displayCount: 2 }; },
+    async probeTick() { return { ok: true, idleMs: 5000, accessibilityTrusted: true, scene: {}, window: { dshOnPrimary: false, mode: "dual", displayCount: 2 } }; },
+    async summon() {
+      await new Promise((r) => setTimeout(r, 15));
+      return failSummon ? { ok: false, error: "ax_write_failed" } : { ok: true, mode: "dual" };
+    },
+    async returnWindow() { return { ok: true }; },
+  };
+  const ctrl = createFocusSummonController({}, {
+    bridge,
+    stateFile: null,
+    now: () => now,
+    config: { autoReturnDelayMs: 40 },
+  });
+  try {
+    ctrl.stateMachine.pinSession("n04-d", {}, now);
+    ctrl.onSessionEvent({ header: { id: "n04-d" } }, TURN_END);
+    await ctrl.runSchedulerTick();
+    assert.equal(ctrl.getMetricsSummary(now).totals.summoned, 1);
+
+    // 触发 40ms 延迟退回并等待自然执行完毕
+    ctrl.onSessionEvent({ header: { id: "n04-d" } }, USER_MSG);
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(ctrl.getMetricsSummary(now).totals.returnedAuto, 1, "默认延迟退回真实执行后必须精确记录 returnedAuto +1");
+
+    // 两次并发同向手动拉窗（底层合并仅执行 1 次），账本只能 +1（总计 2）
+    await Promise.all([
+      ctrl.handleActionRequest({ method: "POST", headers: {}, body: { action: "summon", sessionId: "n04-d" } }, createMockRes()),
+      ctrl.handleActionRequest({ method: "POST", headers: {}, body: { action: "summon", sessionId: "n04-d" } }, createMockRes()),
+    ]);
+    assert.equal(ctrl.getMetricsSummary(now).totals.summoned, 2, "同向合并的手动拉窗绝不能虚增账本");
+
+    // 手动拉窗硬失败绝不计入 summoned
+    failSummon = true;
+    await ctrl.handleActionRequest({ method: "POST", headers: {}, body: { action: "summon", sessionId: "n04-d" } }, createMockRes());
+    assert.equal(ctrl.getMetricsSummary(now).totals.summoned, 2, "手动拉窗失败绝不能计入 summoned");
+  } finally {
+    ctrl.cleanup();
+  }
+
+  // 2. N05：向 totals / deferredByReason 注入额外敏感字段，doctor 严格字段白名单必须彻底剥离
+  const report = buildDoctorReport({
+    platform: "darwin",
+    snapshot: { config: { enabled: true }, pinnedSessions: [] },
+    bridge: { ok: true, supported: true, accessibilityTrusted: true, mode: "dual", displayCount: 2 },
+    metrics: {
+      totals: { pinned: 1, leakedSecretPath: "/Users/bob/secret-key.pem" },
+      deferredByReason: { meeting_app: 2, secretReasonKey: "top-secret-session" },
+      last7Days: [],
+      topSnoozedSessions: [{ sessionId: "secret-sid", title: "秘密" }],
+    },
+  });
+  const docJson = JSON.stringify(report);
+  assert.doesNotMatch(docJson, /leakedSecretPath|secret-key\.pem|secretReasonKey|top-secret-session|secret-sid/);
+
+  // 3. N07：approval/asked 带 callId 时，不同 ID 或缺 ID 不误解除；question 带 callId 时缺 ID 不误解除
+  const sm = createFocusSummonStateMachine();
+  sm.pinSession("n07", {}, 1000);
+  sm.handleSessionEvent("n07", { type: "approval/asked", data: { callId: "appr-100" } }, 1100);
+  sm.handleSessionEvent("n07", { type: "approval/resolved", data: { callId: "appr-999" } }, 1200);
+  assert.equal(sm.getSessionPhase("n07"), "waiting_idle", "不匹配的审批 ID 绝不能解除当前审批等待");
+  sm.handleSessionEvent("n07", { type: "approval/resolved", data: {} }, 1300);
+  assert.equal(sm.getSessionPhase("n07"), "waiting_idle", "缺失 ID 的审批完成事件绝不能误解有明确 ID 的审批");
+  sm.handleSessionEvent("n07", { type: "approval/resolved", data: { callId: "appr-100" } }, 1400);
+  assert.equal(sm.getSessionPhase("n07"), "watching");
+
+  sm.handleSessionEvent("n07", { type: "tool/call", data: { name: "ask_user", callId: "q-200", arguments: {} } }, 1500);
+  sm.handleSessionEvent("n07", { type: "tool/result", data: {} }, 1600);
+  assert.equal(sm.getSessionPhase("n07"), "waiting_idle", "缺失 callId 的 tool/result 绝不能误解有明确 ID 的提问");
+  sm.handleSessionEvent("n07", { type: "tool/result", data: { callId: "q-200" } }, 1700);
+  assert.equal(sm.getSessionPhase("n07"), "watching");
+
+  // 4. N08：Client 卸载后点击旧桌面通知，绝不调用 window.focus() 与 openSession()
+  const client = await loadClientModule();
+  let focusCalls = 0;
+  let openCalls = 0;
+  let capturedNotif = null;
+  class MockNotification {
+    static permission = "granted";
+    constructor() {
+      this.onclick = null;
+      capturedNotif = this;
+    }
+    close() {}
+  }
+  const store = client.createClientStore(
+    { get: (k) => (k === "uiWorkspace" ? { openSession: () => { openCalls += 1; } } : undefined) },
+    {
+      EventSource: null,
+      window: { focus: () => { focusCalls += 1; }, Notification: MockNotification },
+      fetch: async () => ({
+        ok: true,
+        async json() {
+          return {
+            ok: true,
+            instanceId: "inst-n08",
+            version: 1,
+            bridge: { ok: false, supported: false },
+            state: {
+              config: { enabled: true, enableWebNotification: true },
+              activeSummonedSessionId: "s-n08",
+              activeSession: { sessionId: "s-n08", title: "测试", phase: "summoned", summonToken: 1 },
+              pinnedSessions: [],
+            },
+          };
+        },
+      }),
+    },
+  );
+  await store.refresh(true);
+  assert.ok(capturedNotif && typeof capturedNotif.onclick === "function");
+  const openBeforeDispose = openCalls;
+  store.dispose();
+  capturedNotif.onclick();
+  assert.equal(focusCalls, 0, "卸载后点击桌面通知绝不能再调用 window.focus()");
+  assert.equal(openCalls, openBeforeDispose, "卸载后点击桌面通知绝不能再调用 openSession()");
+});

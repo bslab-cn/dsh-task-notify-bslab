@@ -953,6 +953,7 @@ window.__ModuleLoader__.load({
       let lastVersion = null;
       let lastInstanceId = null;
       const retiredInstanceIds = new Set();
+      let lastAutoOpenedKey = null;
       let pollTimer = null;
       let reconnectTimer = null;
       let reconnectAttempt = 0;
@@ -1193,18 +1194,23 @@ window.__ModuleLoader__.load({
         const nextHealth = data.health !== undefined ? data.health : state.health;
         const nextMetrics = data.metrics !== undefined ? data.metrics : state.metrics;
         const nextActiveId = nextSnap?.activeSummonedSessionId || null;
+        const nextActiveSession = nextActiveId
+          ? nextSnap?.activeSession ||
+            nextSnap?.pinnedSessions?.find((item) => item.sessionId === nextActiveId) ||
+            null
+          : null;
+        const autoOpenKey = nextActiveId
+          ? `${nextActiveId}:${nextActiveSession?.summonToken || nextActiveSession?.summonedAt || nextActiveSession?.waitingSince || ""}`
+          : null;
 
-        if (shouldAutoOpenSummonedSession(prevActiveId, nextActiveId)) {
+        if (shouldAutoOpenSummonedSession(prevActiveId, nextActiveId) && autoOpenKey !== lastAutoOpenedKey) {
+          lastAutoOpenedKey = autoOpenKey;
           try {
             ctx?.get?.("uiWorkspace")?.openSession?.(nextActiveId);
           } catch {
             // 安全防御，避免宿主接口变化影响插件
           }
 
-          const nextActiveSession =
-            nextSnap?.activeSession ||
-            nextSnap?.pinnedSessions?.find((item) => item.sessionId === nextActiveId) ||
-            null;
           const isFallback = shouldUseFallbackAlerts({
             bridge: nextBridge,
             health: nextHealth,
@@ -1219,6 +1225,7 @@ window.__ModuleLoader__.load({
               NotificationCtor: resolveNotificationCtor(),
               session: nextActiveSession,
               onClick: (sid) => {
+                if (disposed) return;
                 try {
                   winObj?.focus?.();
                 } catch {
@@ -1235,6 +1242,9 @@ window.__ModuleLoader__.load({
           if (nextSnap?.config?.enableSoundCue === true) {
             playGentleSoundCue(resolveAudioContextCtor());
           }
+        }
+        if (!nextActiveId) {
+          lastAutoOpenedKey = null;
         }
         prevActiveId = nextActiveId;
         state = {

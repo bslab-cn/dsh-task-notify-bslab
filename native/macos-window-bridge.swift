@@ -302,18 +302,30 @@ enum FocusSummonBridgeCLI {
             let verifiedFrame = readAXRect(win)
             let onPrimaryAfter = verifiedFrame.flatMap { screenContaining(rect: $0, primaryHeight: primaryHeight) }
                 .map { screenDisplayID($0) == primaryId } ?? false
-            if !writeOk && !onPrimaryAfter {
+            // AX 写入失败，或回读位置明确不在主屏时，一律判定失败并保留现场状态
+            if !writeOk || (verifiedFrame != nil && !onPrimaryAfter) {
                 emitJSON([
                     "ok": false,
                     "error": "ax_write_failed",
                     "mode": "dual",
                     "accessibilityTrusted": AXIsProcessTrusted(),
                     "preservedState": true,
-                    "message": "移动窗口至主屏失败，保留原状态未改动"
+                    "message": "移动窗口至主屏失败或回读未落入主屏，保留原状态未改动"
                 ])
                 return 1
             }
             let activated = raiseAndActivate(window: win, app: dshApp)
+            if !activated && !dshApp.isActive {
+                emitJSON([
+                    "ok": false,
+                    "error": "activate_failed",
+                    "mode": "dual",
+                    "accessibilityTrusted": AXIsProcessTrusted(),
+                    "preservedState": true,
+                    "message": "主屏置顶激活 DSH 窗口失败，保留原状态未改动"
+                ])
+                return 1
+            }
 
             if opts.warpCursor {
                 let warpTarget = verifiedFrame ?? targetRect
@@ -444,14 +456,15 @@ enum FocusSummonBridgeCLI {
             let verifiedFrame = readAXRect(win)
             let onSidecarAfter = verifiedFrame.flatMap { screenContaining(rect: $0, primaryHeight: primaryHeight) }
                 .map { screenDisplayID($0) == screenDisplayID(sidecarScreen) } ?? false
-            if !movedOk && !onSidecarAfter {
+            // AX 写入失败，或回读位置明确未落回副屏时，一律判定失败并保留副屏坐标与前序焦点记录
+            if !movedOk || (verifiedFrame != nil && !onSidecarAfter) {
                 emitJSON([
                     "ok": false,
                     "error": "ax_write_failed",
                     "mode": "dual",
                     "accessibilityTrusted": AXIsProcessTrusted(),
                     "preservedState": true,
-                    "message": "退回副屏窗口写入失败，已保留副屏坐标与前序焦点记录"
+                    "message": "退回副屏窗口写入失败或回读未落入副屏，已保留副屏坐标与前序焦点记录"
                 ])
                 return 1
             }
@@ -1039,6 +1052,7 @@ enum FocusSummonBridgeCLI {
     /// 物理窗口态快照：供宿主做主屏亲盯识别、手动推回对账与显示器热拔插感应
     static func queryWindowSnapshot(dshPid: Int32?) -> [String: Any] {
         let displayCount = NSScreen.screens.count
+        let trusted = AXIsProcessTrusted()
         var snapshot: [String: Any] = [
             "dshRunning": false,
             "dshPid": NSNull(),
@@ -1047,7 +1061,7 @@ enum FocusSummonBridgeCLI {
             "dshIsFrontmost": false,
             "dshHidden": false,
             "dshMinimized": false,
-            "accessibilityTrusted": false,
+            "accessibilityTrusted": trusted,
             "displayCount": displayCount,
             "mode": displayCount > 1 ? "dual" : "single"
         ]
@@ -1061,8 +1075,6 @@ enum FocusSummonBridgeCLI {
         snapshot["dshHidden"] = dshApp.isHidden
         snapshot["dshIsFrontmost"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == dshApp.processIdentifier
 
-        let trusted = AXIsProcessTrusted()
-        snapshot["accessibilityTrusted"] = trusted
         guard trusted, let win = primaryAXWindow(of: pid), let rect = readAXRect(win) else {
             return snapshot
         }

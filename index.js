@@ -168,6 +168,19 @@ export function createFocusSummonController(ctx, options = {}) {
     return stateVersion;
   }
 
+  function replyJson(res, statusCode, payload, extraHeaders = null) {
+    sendJson(
+      res,
+      statusCode,
+      {
+        instanceId,
+        version: stateVersion,
+        ...(payload && typeof payload === "object" ? payload : {}),
+      },
+      extraHeaders,
+    );
+  }
+
   function buildHealth() {
     let bridgeHealth = null;
     try {
@@ -246,9 +259,13 @@ export function createFocusSummonController(ctx, options = {}) {
             : "auto_moved";
       metrics.recordSummon({ origin }, nowFn());
     },
-    onSummonFailed: (effect) => {
+    onSummonFailed: (effect, bridgeRes) => {
       if (!effect?.sessionId) return;
-      const rb = sm.rollbackFailedSummon(effect.sessionId, nowFn());
+      const rb = sm.rollbackFailedSummon(effect.sessionId, nowFn(), {
+        summonToken: effect.summonToken,
+        errorCode: bridgeRes?.error,
+        detail: bridgeRes?.message,
+      });
       if (rb?.rolledBack) {
         bumpStateVersion();
         persistence.schedulePersist({ urgent: true });
@@ -263,8 +280,8 @@ export function createFocusSummonController(ctx, options = {}) {
   });
 
   const cancelPendingReturn = (opts) => windowOps.cancelPendingReturn(opts);
-  const executeSummonWindow = () => windowOps.executeSummonWindow();
-  const executeReturnWindow = () => windowOps.executeReturnWindow();
+  const executeSummonWindow = (opts) => windowOps.executeSummonWindow(opts);
+  const executeReturnWindow = (opts) => windowOps.executeReturnWindow(opts);
   const runEffects = (effects) => windowOps.runEffects(effects);
 
   function observeAccessibilityTrusted(value) {
@@ -277,6 +294,12 @@ export function createFocusSummonController(ctx, options = {}) {
       cachedBridgeStatus.accessibilityTrusted !== value
     ) {
       cachedBridgeStatus = { ...cachedBridgeStatus, accessibilityTrusted: value };
+    }
+    if (value === true) {
+      const unblocked = sm.clearNativeFailureBlocks(nowFn());
+      if (unblocked > 0 && !disposed) {
+        syncScheduler();
+      }
     }
     if (prev === null || prev === value || disposed) return false;
     accessibilityChangeCount += 1;
@@ -514,9 +537,10 @@ export function createFocusSummonController(ctx, options = {}) {
       const tickNow = nowFn();
       const beforeSnap = sm.getSnapshot(tickNow);
       const work = sm.hasPendingWork(tickNow);
-      const snoozeExpiring = work.hasSnoozed && work.nextSnoozeInMs === 0;
+      const snoozeExpiring = work.hasSnoozed && work.nextSnoozeInMs <= 1200;
       const needsSceneGuard = work.hasWaitingIdle || snoozeExpiring;
-      const needsReconcileProbe = cfg.enableNativeBridge && sm.getReconcileCandidate() !== null;
+      const reconcileTargetBefore = cfg.enableNativeBridge ? sm.getReconcileCandidateInfo() : null;
+      const needsReconcileProbe = reconcileTargetBefore !== null;
 
       const { idleMs, scene, windowState, sceneProbeFailed } = await probeHardwareForTick({
         needsSceneGuard,
@@ -558,17 +582,35 @@ export function createFocusSummonController(ctx, options = {}) {
         lastSceneDecision = null;
       }
 
-      const effects = sm.evaluateTick({ idleMs, sceneDecision, windowState, now: evalNow });
+      // 若本轮未执行物理硬件探测（如缓刑在异步探测期间刚好到期），强制传 idleMs=0 仅转态不拉窗，待下一拍实测场景与停手缓冲
+      const effectiveIdleMs = needsSceneGuard ? idleMs : 0;
+      const effects = sm.evaluateTick({
+        idleMs: effectiveIdleMs,
+        sceneDecision,
+        windowState,
+        now: evalNow,
+      });
 
       let reconcileResult = { reconciled: false };
-      if (windowState && sm.getReconcileCandidate() !== null) {
-        reconcileResult = sm.reconcileWindowState(windowState, evalNow);
+      if (windowState && reconcileTargetBefore !== null) {
+        reconcileResult = sm.reconcileWindowState(windowState, evalNow, {
+          expectedSessionId: reconcileTargetBefore.sessionId,
+          expectedSummonToken: reconcileTargetBefore.summonToken,
+          probeStartedAt: tickNow,
+        });
         if (reconcileResult.reconciled) {
           reconcileCount += 1;
           for (const e of reconcileResult.effects || []) {
             effects.push(e);
           }
         }
+      }
+
+      const hasAutoSummonEffect = effects.some((e) => e.type === "summon_window");
+      if (hasAutoSummonEffect) {
+        // 先等待物理拉窗执行落地（或失败回滚），再广播最终真实状态，杜绝永久失败时每 400ms 误广播 summoned 抢切会话
+        await runEffects(effects);
+        if (disposed) return;
       }
 
       const afterSnap = sm.getSnapshot(evalNow);
@@ -607,7 +649,7 @@ export function createFocusSummonController(ctx, options = {}) {
         }
       }
 
-      syncPreviewHud(afterSnap, idleMs, sceneDecision, cfg);
+      syncPreviewHud(afterSnap, effectiveIdleMs, sceneDecision, cfg);
       const mutated =
         effects.length > 0 ||
         sceneChanged ||
@@ -623,8 +665,10 @@ export function createFocusSummonController(ctx, options = {}) {
       if (effects.length > 0 || reconcileResult.reconciled) {
         persistence.schedulePersist({ urgent: true });
         broadcastState({ immediate: true });
-        await runEffects(effects);
-        if (disposed) return;
+        if (!hasAutoSummonEffect) {
+          await runEffects(effects);
+          if (disposed) return;
+        }
       } else if (mutated) {
         const afterWork = sm.hasPendingWork(evalNow);
         if (
@@ -709,12 +753,7 @@ export function createFocusSummonController(ctx, options = {}) {
   async function handleDoctorRequest(req, res) {
     if (!enforceMethodAndOrigin(req, res, { method: "GET", checkOrigin: false })) return;
     const report = await runDoctor();
-    sendJson(res, 200, {
-      ok: true,
-      version: stateVersion,
-      report,
-      markdown: formatDoctorMarkdown(report),
-    });
+    replyJson(res, 200, { ok: true, report, markdown: formatDoctorMarkdown(report) });
   }
 
   async function handleStateRequest(req, res) {
@@ -728,7 +767,7 @@ export function createFocusSummonController(ctx, options = {}) {
   async function handleEventsRequest(req, res) {
     if (!enforceMethodAndOrigin(req, res, { method: "GET", checkOrigin: false })) return;
     if (disposed) {
-      sendJson(res, 503, { ok: false, version: stateVersion, error: "service_disposed" });
+      replyJson(res, 503, { ok: false, error: "service_disposed" });
       return;
     }
 
@@ -776,7 +815,7 @@ export function createFocusSummonController(ctx, options = {}) {
       return;
     }
     if (disposed) {
-      sendJson(res, 503, { ok: false, instanceId, version: stateVersion, error: "service_disposed" });
+      replyJson(res, 503, { ok: false, error: "service_disposed" });
       return;
     }
 
@@ -787,12 +826,12 @@ export function createFocusSummonController(ctx, options = {}) {
       rawSessionId === null ||
       (typeof rawSessionId === "string" && rawSessionId.trim() === "" && !CONTROL_CHAR_PATTERN.test(rawSessionId))
     ) {
-      sendJson(res, 400, { ok: false, error: "missing_session_id" });
+      replyJson(res, 400, { ok: false, error: "missing_session_id" });
       return;
     }
     const sessionId = sanitizeSessionId(rawSessionId);
     if (!sessionId) {
-      sendJson(res, 400, { ok: false, error: "invalid_session_id" });
+      replyJson(res, 400, { ok: false, error: "invalid_session_id" });
       return;
     }
 
@@ -837,6 +876,7 @@ export function createFocusSummonController(ctx, options = {}) {
     }
 
     persistence.flushPersistSync();
+    syncPreviewHudHideIfNone();
     const effectResults = await runEffects(result.effects || []);
     syncScheduler();
     const bridgeStatus = await refreshBridgeStatus(false);
@@ -844,10 +884,8 @@ export function createFocusSummonController(ctx, options = {}) {
       broadcastState({ immediate: true });
     }
 
-    sendJson(res, 200, {
+    replyJson(res, 200, {
       ok: result.ok !== false,
-      instanceId,
-      version: stateVersion,
       result,
       effectResults,
       pendingReturn: windowOps.getPendingReturn(),
@@ -867,7 +905,7 @@ export function createFocusSummonController(ctx, options = {}) {
       return;
     }
     if (disposed) {
-      sendJson(res, 503, { ok: false, instanceId, version: stateVersion, error: "service_disposed" });
+      replyJson(res, 503, { ok: false, error: "service_disposed" });
       return;
     }
 
@@ -875,7 +913,7 @@ export function createFocusSummonController(ctx, options = {}) {
     if (body.sessionId !== undefined && body.sessionId !== null && body.sessionId !== "") {
       bodySessionId = sanitizeSessionId(body.sessionId);
       if (!bodySessionId) {
-        sendJson(res, 400, { ok: false, version: stateVersion, error: "invalid_session_id" });
+        replyJson(res, 400, { ok: false, error: "invalid_session_id" });
         return;
       }
     }
@@ -892,14 +930,7 @@ export function createFocusSummonController(ctx, options = {}) {
       persistence.flushPersistSync();
       broadcastState({ immediate: true });
       const resNow = nowFn();
-      sendJson(res, 200, {
-        ok: true,
-        version: stateVersion,
-        action,
-        metrics: metrics.getSummary(resNow),
-        state: sm.getSnapshot(resNow),
-        bridge: cachedBridgeStatus,
-      });
+      replyJson(res, 200, { ok: true, action, metrics: metrics.getSummary(resNow), state: sm.getSnapshot(resNow), bridge: cachedBridgeStatus });
       return;
     }
 
@@ -911,23 +942,17 @@ export function createFocusSummonController(ctx, options = {}) {
         health = null;
       }
       cachedBridgeAt = 0;
+      sm.clearNativeFailureBlocks(nowFn());
       let bridgeStatus = cachedBridgeStatus;
       try {
         bridgeStatus = await refreshBridgeStatus(true);
       } catch {
         // 重置后探测失败不影响响应
       }
+      syncScheduler();
       bumpStateVersion();
       broadcastState({ immediate: true });
-      sendJson(res, 200, {
-        ok: true,
-        version: stateVersion,
-        action,
-        reset: health !== null,
-        bridge: bridgeStatus,
-        health: buildHealth(),
-        state: sm.getSnapshot(nowFn()),
-      });
+      replyJson(res, 200, { ok: true, action, reset: health !== null, bridge: bridgeStatus, health: buildHealth(), state: sm.getSnapshot(nowFn()) });
       return;
     }
 
@@ -937,15 +962,7 @@ export function createFocusSummonController(ctx, options = {}) {
         bumpStateVersion();
         broadcastState({ immediate: true });
       }
-      sendJson(res, 200, {
-        ok: true,
-        cancelled,
-        version: stateVersion,
-        action,
-        pendingReturn: null,
-        state: sm.getSnapshot(nowFn()),
-        bridge: cachedBridgeStatus,
-      });
+      replyJson(res, 200, { ok: true, cancelled, action, pendingReturn: null, state: sm.getSnapshot(nowFn()), bridge: cachedBridgeStatus });
       return;
     }
 
@@ -954,46 +971,24 @@ export function createFocusSummonController(ctx, options = {}) {
       const bridgeStatus = await refreshBridgeStatus(true);
       bumpStateVersion();
       broadcastState({ immediate: true });
-      sendJson(res, 200, {
-        ok: true,
-        version: stateVersion,
-        action,
-        axRes,
-        bridge: bridgeStatus,
-        state: sm.getSnapshot(nowFn()),
-      });
+      replyJson(res, 200, { ok: true, action, axRes, bridge: bridgeStatus, state: sm.getSnapshot(nowFn()) });
       return;
     }
 
     if (action === "testSummon") {
-      const bridgeRes = await executeSummonWindow();
+      const bridgeRes = await executeSummonWindow({ manual: true });
       bumpStateVersion();
       broadcastState({ immediate: true });
-      sendJson(res, 200, {
-        ok: Boolean(bridgeRes?.ok),
-        version: stateVersion,
-        action,
-        bridgeRes,
-        bridge: cachedBridgeStatus,
-        state: sm.getSnapshot(nowFn()),
-      });
+      replyJson(res, 200, { ok: Boolean(bridgeRes?.ok), action, bridgeRes, bridge: cachedBridgeStatus, state: sm.getSnapshot(nowFn()) });
       return;
     }
 
     if (action === "testReturn") {
       cancelPendingReturn({ broadcast: false });
-      const bridgeRes = await executeReturnWindow();
+      const bridgeRes = await executeReturnWindow({ manual: true });
       bumpStateVersion();
       broadcastState({ immediate: true });
-      sendJson(res, 200, {
-        ok: Boolean(bridgeRes?.ok),
-        version: stateVersion,
-        action,
-        bridgeRes,
-        pendingReturn: null,
-        bridge: cachedBridgeStatus,
-        state: sm.getSnapshot(nowFn()),
-      });
+      replyJson(res, 200, { ok: Boolean(bridgeRes?.ok), action, bridgeRes, pendingReturn: null, bridge: cachedBridgeStatus, state: sm.getSnapshot(nowFn()) });
       return;
     }
 
@@ -1002,25 +997,16 @@ export function createFocusSummonController(ctx, options = {}) {
     let result;
     if (action === "summon") {
       result = sm.summonNow(targetSid, actNow);
-      if (result?.ok) {
-        recordSummonsFromSnapshots(snap, sm.getSnapshot(actNow), actNow);
-      }
     } else if (action === "snooze") {
       result = sm.snoozeSession(targetSid, body.minutes, actNow);
       if (result?.ok) {
-        metrics.recordSnooze(
-          { sessionId: targetSid, title: beforeEntry?.title || targetSid },
-          actNow,
-        );
+        metrics.recordSnooze({ sessionId: targetSid, title: beforeEntry?.title || targetSid }, actNow);
         policySync.emitProcrastinationSignal(targetSid, result.snoozeCount, actNow);
       }
     } else if (action === "snoozeTomorrow") {
       result = sm.snoozeUntilTomorrow(targetSid, actNow);
       if (result?.ok) {
-        metrics.recordSnooze(
-          { sessionId: targetSid, title: beforeEntry?.title || targetSid },
-          actNow,
-        );
+        metrics.recordSnooze({ sessionId: targetSid, title: beforeEntry?.title || targetSid }, actNow);
         policySync.emitProcrastinationSignal(targetSid, result.snoozeCount, actNow);
       }
     } else if (action === "archive") {
@@ -1036,45 +1022,32 @@ export function createFocusSummonController(ctx, options = {}) {
       if (targetSid && snap.pinnedSessions.some((s) => s.sessionId === targetSid)) {
         result = sm.dismissToSidecar(targetSid, { snooze: Boolean(body.snooze) }, nowFn());
       } else {
-        const bridgeRes = await executeReturnWindow();
+        const bridgeRes = await executeReturnWindow({ manual: true });
         bumpStateVersion();
         broadcastState({ immediate: true });
-        sendJson(res, 200, {
-          ok: true,
-          version: stateVersion,
-          action,
-          bridgeRes,
-          bridge: cachedBridgeStatus,
-          state: sm.getSnapshot(nowFn()),
-        });
+        replyJson(res, 200, { ok: true, action, bridgeRes, bridge: cachedBridgeStatus, state: sm.getSnapshot(nowFn()) });
         return;
       }
     } else {
-      sendJson(res, 400, { ok: false, version: stateVersion, error: "unknown_action" });
+      replyJson(res, 400, { ok: false, error: "unknown_action" });
       return;
     }
 
     if (!result?.ok) {
-      sendJson(res, 404, {
-        ok: false,
-        version: stateVersion,
-        error: "session_not_pinned",
-        state: sm.getSnapshot(nowFn()),
-      });
+      replyJson(res, 404, { ok: false, error: "session_not_pinned", state: sm.getSnapshot(nowFn()) });
       return;
     }
 
     bumpStateVersion();
     persistence.flushPersistSync();
+    syncPreviewHudHideIfNone();
     const effectResults = await runEffects(result.effects || []);
     syncScheduler();
     const bridgeStatus = await refreshBridgeStatus(false);
     broadcastState({ immediate: true });
 
-    sendJson(res, 200, {
+    replyJson(res, 200, {
       ok: true,
-      instanceId,
-      version: stateVersion,
       action,
       result,
       effectResults,
@@ -1095,7 +1068,7 @@ export function createFocusSummonController(ctx, options = {}) {
       return;
     }
     if (disposed) {
-      sendJson(res, 503, { ok: false, instanceId, version: stateVersion, error: "service_disposed" });
+      replyJson(res, 503, { ok: false, error: "service_disposed" });
       return;
     }
 
@@ -1105,7 +1078,7 @@ export function createFocusSummonController(ctx, options = {}) {
       userConfig[key] = updated[key];
     }
     if (!updated.enabled) {
-      cancelPendingReturn({ broadcast: false });
+      windowOps.onGlobalPause({ broadcast: false });
       previewHud?.hide?.({ resetDismiss: true });
     } else if (updated.enableNativeHud === false) {
       previewHud?.hide?.({ resetDismiss: true });
@@ -1119,10 +1092,8 @@ export function createFocusSummonController(ctx, options = {}) {
     if (hasPatch) {
       broadcastState({ immediate: true });
     }
-    sendJson(res, 200, {
+    replyJson(res, 200, {
       ok: true,
-      instanceId,
-      version: stateVersion,
       config: updated,
       pendingReturn: windowOps.getPendingReturn(),
       state: sm.getSnapshot(nowFn()),
@@ -1281,6 +1252,7 @@ export function createFocusSummonController(ctx, options = {}) {
       bumpStateVersion();
     }
     persistence.flushPersistSync();
+    syncPreviewHudHideIfNone();
     await runEffects(res.effects || []);
     syncScheduler();
     if (changed) {
@@ -1309,7 +1281,7 @@ export function createFocusSummonController(ctx, options = {}) {
   function cleanup() {
     if (disposed) return;
     disposed = true;
-    cancelPendingReturn();
+    windowOps.onGlobalPause({ broadcast: false });
     try {
       previewHud?.dispose?.();
     } catch {
