@@ -111,6 +111,8 @@ function buildMarkedPatchBlock() {
     "    procrastinationThreshold: 3",
     "    tomorrowResumeHour: 9",
     "    tomorrowResumeMinute: 30",
+    "    enableWebNotification: true",
+    "    enableSoundCue: false",
   ].join("\n");
   return `${BEGIN_MARKER}\n${body}\n${END_MARKER}`;
 }

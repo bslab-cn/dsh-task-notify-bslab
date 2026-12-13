@@ -39,3 +39,6 @@
         procrastinationThreshold: 3
         tomorrowResumeHour: 9
         tomorrowResumeMinute: 30
+        # 跨平台优雅降级与辅助提醒（非 macOS / 纯网页 / 桥接熔断时自动兜底）
+        enableWebNotification: true
+        enableSoundCue: false

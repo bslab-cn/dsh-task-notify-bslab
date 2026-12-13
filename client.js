@@ -145,6 +145,160 @@ window.__ModuleLoader__.load({
       return pinned.length > 0;
     }
 
+    function shouldUseFallbackAlerts({ bridge, health, config } = {}) {
+      if (bridge?.supported === false) return true;
+      if (config?.enableNativeBridge === false) return true;
+      if (bridge?.binaryMissing === true) return true;
+      if (health?.bridge?.circuitState === "open") return true;
+      return false;
+    }
+
+    function formatFallbackTitle(baseTitle, activeSession, tick = 0) {
+      const safeBase = typeof baseTitle === "string" ? baseTitle : String(baseTitle || "");
+      if (!activeSession || typeof activeSession !== "object") return safeBase;
+      const safeTick = Number.isFinite(Number(tick)) ? Math.floor(Number(tick)) : 0;
+      if (safeTick % 2 === 0) {
+        const label = formatTriggerLabel(activeSession.triggerReason);
+        const title = activeSession.title || activeSession.sessionId || "督办线程";
+        return `🔔【${label}】${title}`;
+      }
+      return `📌 督办待批 · ${safeBase}`;
+    }
+
+    function setAudioParam(param, value, atTime, rampTo, rampEndTime, endValue, stopTime) {
+      if (!param || typeof param !== "object") return;
+      if (typeof param.setValueAtTime === "function") {
+        param.setValueAtTime(value, atTime);
+        if (rampTo !== undefined && typeof param.linearRampToValueAtTime === "function") {
+          param.linearRampToValueAtTime(rampTo, rampEndTime);
+        }
+        if (endValue !== undefined && typeof param.exponentialRampToValueAtTime === "function") {
+          param.exponentialRampToValueAtTime(endValue, stopTime);
+        }
+      } else {
+        param.value = rampTo !== undefined ? rampTo : value;
+      }
+    }
+
+    function playGentleSoundCue(AudioCtxCtor) {
+      const Ctor =
+        AudioCtxCtor !== undefined
+          ? AudioCtxCtor
+          : typeof window !== "undefined"
+            ? window.AudioContext || window.webkitAudioContext
+            : typeof globalThis !== "undefined"
+              ? globalThis.AudioContext || globalThis.webkitAudioContext
+              : null;
+      if (typeof Ctor !== "function") return false;
+
+      try {
+        const audioCtx = new Ctor();
+        if (
+          !audioCtx ||
+          typeof audioCtx.createOscillator !== "function" ||
+          typeof audioCtx.createGain !== "function"
+        ) {
+          if (typeof audioCtx?.close === "function") {
+            try {
+              const p = audioCtx.close();
+              if (p && typeof p.catch === "function") p.catch(() => {});
+            } catch {
+              // 忽略关闭异常
+            }
+          }
+          return false;
+        }
+
+        if (audioCtx.state === "suspended" && typeof audioCtx.resume === "function") {
+          try {
+            const p = audioCtx.resume();
+            if (p && typeof p.catch === "function") p.catch(() => {});
+          } catch {
+            // 忽略自动播放策略限制
+          }
+        }
+
+        const now = Number.isFinite(audioCtx.currentTime) ? audioCtx.currentTime : 0;
+        // 纯本地 Web Audio 合成柔和双音（587Hz -> 880Hz，峰值音量 0.06，总时长 0.25s < 0.28s）
+        const notes = [
+          { freq: 587, start: now, end: now + 0.11 },
+          { freq: 880, start: now + 0.11, end: now + 0.25 },
+        ];
+        for (const note of notes) {
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          if (!osc || !gain) return false;
+          osc.type = "sine";
+          setAudioParam(osc.frequency, note.freq, note.start);
+          setAudioParam(gain.gain, 0.0001, note.start, 0.06, note.start + 0.015, 0.0001, note.end);
+          if (typeof osc.connect === "function") osc.connect(gain);
+          if (typeof gain.connect === "function" && audioCtx.destination !== undefined) {
+            gain.connect(audioCtx.destination);
+          }
+          if (typeof osc.start === "function") osc.start(note.start);
+          if (typeof osc.stop === "function") osc.stop(note.end);
+        }
+
+        if (typeof audioCtx.close === "function") {
+          const closeTimer = setTimeout(() => {
+            try {
+              const res = audioCtx.close();
+              if (res && typeof res.catch === "function") res.catch(() => {});
+            } catch {
+              // 忽略关闭异常
+            }
+          }, 350);
+          if (typeof closeTimer?.unref === "function") {
+            closeTimer.unref();
+          }
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function dispatchBrowserNotification({ NotificationCtor, session, onClick } = {}) {
+      if (!session || typeof session !== "object" || !session.sessionId) return null;
+      const Ctor =
+        NotificationCtor !== undefined
+          ? NotificationCtor
+          : typeof window !== "undefined" && typeof window.Notification === "function"
+            ? window.Notification
+            : typeof globalThis !== "undefined" && typeof globalThis.Notification === "function"
+              ? globalThis.Notification
+              : null;
+      if (typeof Ctor !== "function" || Ctor.permission !== "granted") {
+        return null;
+      }
+
+      const sessionTitle = session.title || session.sessionId;
+      const title = `📌 督办：${sessionTitle}`;
+      const reasonLabel = formatTriggerLabel(session.triggerReason);
+      const summary = session.lastSummary || session.triggerDetail || "等待处理";
+      const body = summary === reasonLabel ? reasonLabel : `${reasonLabel} · ${summary}`;
+
+      try {
+        const notice = new Ctor(title, {
+          body,
+          tag: `dsh-focus-summon:${session.sessionId}`,
+        });
+        if (notice && typeof onClick === "function") {
+          notice.onclick = () => {
+            try {
+              if (typeof notice.close === "function") notice.close();
+            } catch {
+              // 忽略通知关闭异常
+            }
+            onClick(session.sessionId);
+          };
+        }
+        return notice;
+      } catch {
+        return null;
+      }
+    }
+
     const QUIET_HOURS_PRESETS = [
       { start: "22:30", end: "08:00" },
       { start: "23:00", end: "07:00" },
@@ -702,8 +856,30 @@ window.__ModuleLoader__.load({
       let eventSource = null;
       let sseStateListener = null;
       let toastTimer = null;
+      let titleBlinkTimer = null;
+      let savedBaseTitle = null;
+      let titleBlinkTick = 0;
+      let titleBlinkSession = null;
       let disposed = false;
       const listeners = new Set();
+
+      const docObj =
+        options?.document !== undefined
+          ? options.document
+          : typeof document !== "undefined"
+            ? document
+            : null;
+      const winObj =
+        options?.window !== undefined
+          ? options.window
+          : typeof window !== "undefined"
+            ? window
+            : null;
+      const titleBlinkIntervalMs =
+        Number.isFinite(Number(options?.titleBlinkIntervalMs)) &&
+        Number(options?.titleBlinkIntervalMs) >= 10
+          ? Number(options.titleBlinkIntervalMs)
+          : 1000;
 
       const fetchImpl =
         typeof options?.fetch === "function"
@@ -713,6 +889,24 @@ window.__ModuleLoader__.load({
             : typeof fetch === "function"
               ? fetch
               : null;
+
+      function resolveNotificationCtor() {
+        if (options?.Notification !== undefined) return options.Notification;
+        if (winObj && typeof winObj.Notification === "function") return winObj.Notification;
+        if (typeof globalThis !== "undefined" && typeof globalThis.Notification === "function") {
+          return globalThis.Notification;
+        }
+        return null;
+      }
+
+      function resolveAudioContextCtor() {
+        if (options?.AudioContext !== undefined) return options.AudioContext;
+        if (winObj) return winObj.AudioContext || winObj.webkitAudioContext || null;
+        if (typeof globalThis !== "undefined") {
+          return globalThis.AudioContext || globalThis.webkitAudioContext || null;
+        }
+        return null;
+      }
 
       function resolveEventSourceCtor() {
         if (typeof options?.EventSource === "function") return options.EventSource;
@@ -803,6 +997,58 @@ window.__ModuleLoader__.load({
         }, 4200);
       }
 
+      function stopTitleBlink() {
+        if (titleBlinkTimer !== null) {
+          clearInterval(titleBlinkTimer);
+          titleBlinkTimer = null;
+        }
+        if (savedBaseTitle !== null && docObj) {
+          try {
+            docObj.title = savedBaseTitle;
+          } catch {
+            // 忽略还原标题异常
+          }
+        }
+        savedBaseTitle = null;
+        titleBlinkTick = 0;
+        titleBlinkSession = null;
+      }
+
+      function syncTitleBlink() {
+        if (disposed) {
+          stopTitleBlink();
+          return;
+        }
+        const activeSession = state.snapshot?.activeSession || null;
+        const isFallback = shouldUseFallbackAlerts({
+          bridge: state.bridge,
+          health: state.health,
+          config: state.snapshot?.config,
+        });
+        const isHidden = Boolean(docObj && docObj.hidden === true);
+        if (!activeSession || (!isFallback && !isHidden) || !docObj || typeof docObj.title !== "string") {
+          stopTitleBlink();
+          return;
+        }
+
+        titleBlinkSession = activeSession;
+        if (titleBlinkTimer === null) {
+          savedBaseTitle = docObj.title;
+          titleBlinkTick = 0;
+          docObj.title = formatFallbackTitle(savedBaseTitle, titleBlinkSession, titleBlinkTick);
+          titleBlinkTimer = setInterval(() => {
+            if (disposed || savedBaseTitle === null || !docObj) return;
+            titleBlinkTick += 1;
+            docObj.title = formatFallbackTitle(savedBaseTitle, titleBlinkSession, titleBlinkTick);
+          }, titleBlinkIntervalMs);
+          if (typeof titleBlinkTimer.unref === "function") {
+            titleBlinkTimer.unref();
+          }
+        } else if (savedBaseTitle !== null) {
+          docObj.title = formatFallbackTitle(savedBaseTitle, titleBlinkSession, titleBlinkTick);
+        }
+      }
+
       function applyPayload(data) {
         if (!data || typeof data !== "object") return false;
         const incomingVersion = data.version;
@@ -828,6 +1074,41 @@ window.__ModuleLoader__.load({
           } catch {
             // 安全防御，避免宿主接口变化影响插件
           }
+
+          const nextActiveSession =
+            nextSnap?.activeSession ||
+            nextSnap?.pinnedSessions?.find((item) => item.sessionId === nextActiveId) ||
+            null;
+          const isFallback = shouldUseFallbackAlerts({
+            bridge: nextBridge,
+            health: nextHealth,
+            config: nextSnap?.config,
+          });
+          if (
+            isFallback &&
+            nextSnap?.config?.enableWebNotification !== false &&
+            nextActiveSession
+          ) {
+            dispatchBrowserNotification({
+              NotificationCtor: resolveNotificationCtor(),
+              session: nextActiveSession,
+              onClick: (sid) => {
+                try {
+                  winObj?.focus?.();
+                } catch {
+                  // 忽略窗口聚焦异常
+                }
+                try {
+                  ctx?.get?.("uiWorkspace")?.openSession?.(sid);
+                } catch {
+                  // 忽略切换线程异常
+                }
+              },
+            });
+          }
+          if (nextSnap?.config?.enableSoundCue === true) {
+            playGentleSoundCue(resolveAudioContextCtor());
+          }
         }
         prevActiveId = nextActiveId;
         state = {
@@ -840,6 +1121,7 @@ window.__ModuleLoader__.load({
           health: nextHealth,
           lastVersion,
         };
+        syncTitleBlink();
         notify();
         return true;
       }
@@ -1052,21 +1334,24 @@ window.__ModuleLoader__.load({
       let visibilityListener = null;
 
       function attachWindowWakeListeners() {
-        if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        if (winObj && typeof winObj.addEventListener === "function") {
           focusListener = () => {
             if (!disposed && listeners.size > 0 && state.transport !== "sse") {
               void refresh(false);
             }
           };
-          window.addEventListener("focus", focusListener);
+          winObj.addEventListener("focus", focusListener);
         }
-        if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+        if (docObj && typeof docObj.addEventListener === "function") {
           visibilityListener = () => {
-            if (!disposed && listeners.size > 0 && !document.hidden && state.transport !== "sse") {
+            if (!disposed) {
+              syncTitleBlink();
+            }
+            if (!disposed && listeners.size > 0 && !docObj.hidden && state.transport !== "sse") {
               void refresh(false);
             }
           };
-          document.addEventListener("visibilitychange", visibilityListener);
+          docObj.addEventListener("visibilitychange", visibilityListener);
         }
       }
 
@@ -1074,6 +1359,7 @@ window.__ModuleLoader__.load({
 
       function dispose() {
         disposed = true;
+        stopTitleBlink();
         clearPollTimer();
         clearReconnectTimer();
         closeEventSource();
@@ -1081,11 +1367,11 @@ window.__ModuleLoader__.load({
           clearTimeout(toastTimer);
           toastTimer = null;
         }
-        if (focusListener && typeof window !== "undefined" && typeof window.removeEventListener === "function") {
-          window.removeEventListener("focus", focusListener);
+        if (focusListener && winObj && typeof winObj.removeEventListener === "function") {
+          winObj.removeEventListener("focus", focusListener);
         }
-        if (visibilityListener && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
-          document.removeEventListener("visibilitychange", visibilityListener);
+        if (visibilityListener && docObj && typeof docObj.removeEventListener === "function") {
+          docObj.removeEventListener("visibilitychange", visibilityListener);
         }
         listeners.clear();
         state = { ...state, transport: "idle" };
@@ -1617,7 +1903,25 @@ window.__ModuleLoader__.load({
           snoozeMinutes: 5,
           procrastinationThreshold: 3,
           maxPinnedSessions: 2,
+          enableWebNotification: true,
+          enableSoundCue: false,
         };
+        const notifCtor =
+          typeof window !== "undefined" && typeof window.Notification === "function"
+            ? window.Notification
+            : typeof globalThis !== "undefined" && typeof globalThis.Notification === "function"
+              ? globalThis.Notification
+              : null;
+        const [notifPermission, setNotifPermission] = ReactMod.useState(() =>
+          notifCtor && typeof notifCtor.permission === "string"
+            ? notifCtor.permission
+            : "unsupported",
+        );
+        const fallbackModeActive = shouldUseFallbackAlerts({
+          bridge,
+          health: snap.health,
+          config: cfg,
+        });
         const bridge = snap.bridge || {};
         const displayModeText =
           bridge.supported === false
@@ -1968,6 +2272,107 @@ window.__ModuleLoader__.load({
                   ),
                 )
               : null,
+            h("div", { className: "dsh-fs-section-title" }, "跨平台与辅助提醒"),
+            fallbackModeActive
+              ? h(
+                  "div",
+                  { className: "dsh-fs-scene-note" },
+                  "💡 当前处于跨平台 / 降级提醒模式：督办触发时将自动通过标签页标题闪烁、桌面通知与可选轻音提醒。",
+                )
+              : null,
+            h(
+              "div",
+              { className: "dsh-fs-row" },
+              h(
+                "span",
+                null,
+                notifPermission === "denied"
+                  ? "浏览器桌面通知（当前权限已被浏览器拦截）"
+                  : "浏览器桌面通知（降级或后台时弹窗提醒）",
+              ),
+              h(
+                "div",
+                { className: "dsh-fs-actions" },
+                notifPermission === "default" &&
+                notifCtor &&
+                typeof notifCtor.requestPermission === "function"
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-btn dsh-fs-btn-warn",
+                        onClick: () => {
+                          void Promise.resolve(notifCtor.requestPermission())
+                            .then((perm) => {
+                              const nextPerm =
+                                typeof perm === "string"
+                                  ? perm
+                                  : notifCtor?.permission || "default";
+                              setNotifPermission(nextPerm);
+                              if (nextPerm === "granted") {
+                                store.showToast("已开启浏览器桌面通知权限");
+                              } else if (nextPerm === "denied") {
+                                store.showToast("浏览器通知权限被拒绝，可在站点设置中重新允许");
+                              }
+                            })
+                            .catch(() => {
+                              store.showToast("请求浏览器通知权限失败");
+                            });
+                        },
+                      },
+                      "🔔 允许浏览器通知",
+                    )
+                  : null,
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-fs-seg-btn",
+                    "data-active": String(cfg.enableWebNotification !== false),
+                    onClick: () =>
+                      void store.postConfig({
+                        enableWebNotification: !(cfg.enableWebNotification !== false),
+                      }),
+                  },
+                  cfg.enableWebNotification !== false ? "开启" : "关闭",
+                ),
+              ),
+            ),
+            h(
+              "div",
+              { className: "dsh-fs-row" },
+              h("span", null, "柔和双音轻提示（纯本地合成，无外部音频）"),
+              h(
+                "div",
+                { className: "dsh-fs-actions" },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-fs-btn",
+                    onClick: () => {
+                      if (!playGentleSoundCue()) {
+                        store.showToast("当前环境不支持 Web Audio 提示音");
+                      }
+                    },
+                  },
+                  "🔊 试听提示音",
+                ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-fs-seg-btn",
+                    "data-active": String(cfg.enableSoundCue === true),
+                    onClick: () =>
+                      void store.postConfig({
+                        enableSoundCue: !(cfg.enableSoundCue === true),
+                      }),
+                  },
+                  cfg.enableSoundCue === true ? "开启" : "关闭",
+                ),
+              ),
+            ),
             h(
               "div",
               { className: "dsh-fs-row" },
@@ -2138,6 +2543,10 @@ window.__ModuleLoader__.load({
     exports.sortSessionsForOverview = sortSessionsForOverview;
     exports.formatCircuitNotice = formatCircuitNotice;
     exports.shouldWarnAccessibilityRevoked = shouldWarnAccessibilityRevoked;
+    exports.shouldUseFallbackAlerts = shouldUseFallbackAlerts;
+    exports.formatFallbackTitle = formatFallbackTitle;
+    exports.playGentleSoundCue = playGentleSoundCue;
+    exports.dispatchBrowserNotification = dispatchBrowserNotification;
 
     return module.exports;
   },
