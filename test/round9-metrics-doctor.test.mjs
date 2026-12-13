@@ -389,7 +389,7 @@ test("Host 集成: 全链路埋点、防社死同一等待不重复累加、/doc
     bridge: mockBridge,
     platform: "darwin",
     now: () => fakeNow,
-    config: { autoReturnDelayMs: 0, idleGuardMs: 2000 },
+    config: { autoReturnDelayMs: 0, idleGuardMs: 2000, previewLeadMs: 0 },
   });
   const cleanup = controller.start();
 

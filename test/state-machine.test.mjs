@@ -10,7 +10,7 @@ test("配置标准化：越界数值应正确钳位并保留合法布尔项", ()
   const cfg = normalizeConfig({
     enabled: false,
     idleGuardMs: 999_999,
-    previewLeadMs: 10,
+    previewLeadMs: -10,
     snoozeMinutes: 0,
     autoReturnDelayMs: -50,
     maxPinnedSessions: 99,
@@ -21,7 +21,7 @@ test("配置标准化：越界数值应正确钳位并保留合法布尔项", ()
 
   assert.equal(cfg.enabled, false);
   assert.equal(cfg.idleGuardMs, 30_000);
-  assert.equal(cfg.previewLeadMs, 500);
+  assert.equal(cfg.previewLeadMs, 0);
   assert.equal(cfg.snoozeMinutes, 1);
   assert.equal(cfg.autoReturnDelayMs, 0);
   assert.equal(cfg.maxPinnedSessions, 10);

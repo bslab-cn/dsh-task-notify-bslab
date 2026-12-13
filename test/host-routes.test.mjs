@@ -131,7 +131,7 @@ test("Host 路由与事件控制器：完整走通 pin -> event -> tick -> actio
     stateFile,
     bridge: mockBridge,
     now: () => fakeNow,
-    config: { autoReturnDelayMs: 50 },
+    config: { autoReturnDelayMs: 50, previewLeadMs: 0 },
   });
   const cleanup = controller.start();
 

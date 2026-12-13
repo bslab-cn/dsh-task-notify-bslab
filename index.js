@@ -35,11 +35,15 @@ import { evaluateSceneGuard } from "./lib/scene-guard.js";
 import { createMetricsTracker } from "./lib/metrics.js";
 import { buildDoctorReport, formatDoctorMarkdown } from "./lib/doctor.js";
 import {
+  ACTION_ALIAS,
   clampSceneBypassMinutes,
+  createHudSyncCoordinator,
   didTickMutateSnapshot,
   diffSessionTransition,
+  isPreviewHudAvailable,
   isQuietSleepActive,
   isSceneDecisionChanged,
+  mergeBridgeCacheFromAction,
   parseAgentErrorPayload,
   pickConfigPatch,
   pruneOrphanPinnedSessions,
@@ -60,23 +64,6 @@ export {
 };
 
 const BRIDGE_STATUS_TTL_MS = 8000;
-
-const ACTION_ALIAS = Object.freeze({
-  "request-accessibility": "requestAccessibility",
-  "test-summon": "testSummon",
-  "test-return": "testReturn",
-  "summon-now": "summon",
-  "cancel-return": "cancelReturn",
-  "keep-on-primary": "keepOnPrimary",
-  "keep_on_primary": "keepOnPrimary",
-  "snooze-tomorrow": "snoozeTomorrow",
-  "bypass-scene": "bypassScene",
-  "bypass_scene": "bypassScene",
-  "clear-scene-bypass": "clearSceneBypass",
-  "clear_scene_bypass": "clearSceneBypass",
-  "reset-bridge": "resetBridge",
-  "reset-metrics": "resetMetrics",
-});
 
 export function createFocusSummonController(ctx, options = {}) {
   const patchConfig = pickConfigPatch(options.config);
@@ -158,6 +145,7 @@ export function createFocusSummonController(ctx, options = {}) {
   let lastAccessibilityTrusted = null;
   let accessibilityChangeCount = 0;
   let lastSceneDecision = null;
+  let preFocusSessionId = null;
   let stateVersion = 1;
   const recordedDeferredKeys = new Set();
 
@@ -220,6 +208,7 @@ export function createFocusSummonController(ctx, options = {}) {
       bridge: bridgeStatus,
       pendingWork: sm.hasPendingWork(now),
       pendingReturn: windowOps.getPendingReturn(),
+      preFocusSessionId,
       sceneGuard: lastSceneDecision,
       sceneBypassUntil: getActiveSceneBypassUntil(now),
       hud: typeof previewHud?.getStatus === "function" ? previewHud.getStatus() : null,
@@ -264,10 +253,30 @@ export function createFocusSummonController(ctx, options = {}) {
     invalidateBridgeCache: () => {
       cachedBridgeAt = 0;
     },
+    updateBridgeCacheFromAction: (actionRes) => {
+      const merged = mergeBridgeCacheFromAction(cachedBridgeStatus, actionRes, nowFn());
+      cachedBridgeStatus = merged.nextCache;
+      cachedBridgeAt = merged.nextAt;
+      if (merged.mode) lastDisplayMode = merged.mode;
+      if (merged.accessibilityTrusted !== undefined) {
+        observeAccessibilityTrusted(merged.accessibilityTrusted);
+      }
+    },
     refreshBridgeStatus: (force) => refreshBridgeStatus(force),
     bumpStateVersion,
     broadcastState,
+    onBeforeSummonWindow: (effect) => {
+      if (disposed || !effect?.sessionId) return;
+      let circuitOpen = false;
+      try { circuitOpen = bridge?.getHealth?.()?.circuitState === "open"; } catch { circuitOpen = false; }
+      if (lastAccessibilityTrusted === false || cachedBridgeStatus?.accessibilityTrusted === false || circuitOpen) {
+        return;
+      }
+      preFocusSessionId = effect.sessionId;
+      broadcastState({ immediate: true });
+    },
     onSummonSucceeded: (effect) => {
+      preFocusSessionId = null;
       let origin;
       if (effect.type === "focus_session") {
         if (effect.reason === "already_on_primary") {
@@ -282,6 +291,7 @@ export function createFocusSummonController(ctx, options = {}) {
       metrics.recordSummon({ origin }, nowFn());
     },
     onSummonFailed: (effect, bridgeRes) => {
+      preFocusSessionId = null;
       if (!effect?.sessionId) return;
       const rb = sm.rollbackFailedSummon(effect.sessionId, nowFn(), {
         summonToken: effect.summonToken,
@@ -330,96 +340,24 @@ export function createFocusSummonController(ctx, options = {}) {
     return true;
   }
 
-  function syncPreviewHud(snapshot, idleMs, sceneDecision, cfg) {
-    if (!previewHud) return;
-    const blocked = Boolean(sceneDecision && sceneDecision.allowed === false);
-    const previews = Array.isArray(snapshot?.previewSessions) ? snapshot.previewSessions : [];
-    if (!cfg?.enabled || cfg?.enableNativeHud === false || blocked || previews.length === 0) {
-      previewHud.hide({ resetDismiss: previews.length === 0 });
-      return;
-    }
-    const target = previews[0];
-    const remainingMs = Math.max(0, cfg.idleGuardMs - (Number(idleMs) || 0));
-    previewHud.show({
-      sessionId: target.sessionId,
-      title: target.title || target.sessionId,
-      detail: target.lastSummary || target.triggerDetail || "",
-      reason: target.triggerReason || "turn-end",
-      remainingMs,
-      totalMs: cfg.idleGuardMs,
-      snoozeMinutes: cfg.snoozeMinutes,
-      waitingSince: target.waitingSince,
-    });
-  }
-
-  function syncPreviewHudHideIfNone(now = nowFn()) {
-    if (!previewHud) return;
-    const cfg = sm.getConfig();
-    const snap = sm.getSnapshot(now);
-    const previews = Array.isArray(snap?.previewSessions) ? snap.previewSessions : [];
-    if (!cfg.enabled || cfg.enableNativeHud === false || previews.length === 0) {
-      previewHud.hide({ resetDismiss: previews.length === 0 });
-    }
-  }
-
-  function handleHudAction(msg) {
-    if (disposed || !msg || typeof msg !== "object") return;
-    const action = String(msg.action || "").trim();
-    const sid = String(msg.sessionId || "").trim();
-    if (!sid) return;
-    if (action === "dismiss_hud") {
-      previewHud.hide({ resetDismiss: false });
-      return;
-    }
-    if (!sm.getConfig().enabled) {
-      previewHud.hide({ resetDismiss: true });
-      return;
-    }
-    const now = nowFn();
-    const beforeSnap = sm.getSnapshot(now);
-    const beforeEntry = beforeSnap.pinnedSessions.find((s) => s.sessionId === sid) || null;
-    // B05 防过期按钮误触发：summon 仅允许当前仍处于 waiting_idle；snooze 仅允许 waiting_idle 或当前 summoned，绝不误操作已解除/已取消/已归档线程
-    const phaseAllowed =
-      action === "summon"
-        ? beforeEntry?.phase === "waiting_idle"
-        : action === "snooze"
-          ? beforeEntry?.phase === "waiting_idle" || beforeEntry?.phase === "summoned"
-          : false;
-    if (!beforeEntry || !phaseAllowed) {
-      previewHud.hide({ resetDismiss: true });
-      return;
-    }
-    if (
-      msg.waitingSince !== undefined &&
-      msg.waitingSince !== null &&
-      beforeEntry.waitingSince !== null &&
-      beforeEntry.waitingSince !== msg.waitingSince
-    ) {
-      previewHud.hide({ resetDismiss: true });
-      return;
-    }
-    const res =
-      action === "summon"
-        ? sm.summonNow(sid, now)
-        : action === "snooze"
-          ? sm.snoozeSession(sid, msg.minutes, now)
-          : null;
-    if (res?.ok) {
-      if (action === "snooze") {
-        metrics.recordSnooze({ sessionId: sid, title: beforeEntry.title || sid }, now);
-        policySync.emitProcrastinationSignal(sid, res.snoozeCount, now);
-      }
-      previewHud.hide({ resetDismiss: true });
-      bumpStateVersion();
-      persistence.flushPersistSync();
-      void runEffects(res.effects || []);
-      syncScheduler();
-      broadcastState({ immediate: true });
-    }
-  }
+  const hudSync = createHudSyncCoordinator({
+    sm,
+    previewHud,
+    policySync,
+    metrics,
+    persistence,
+    nowFn,
+    isDisposed: () => disposed,
+    isTickRunning: () => tickRunning,
+    runSchedulerTick: () => runSchedulerTick(),
+    runEffects,
+    syncScheduler: () => syncScheduler(),
+    bumpStateVersion,
+    broadcastState,
+  });
 
   if (typeof previewHud?.setActionHandler === "function") {
-    previewHud.setActionHandler(handleHudAction);
+    previewHud.setActionHandler((msg) => hudSync.handleAction(msg));
   }
 
   async function refreshBridgeStatus(force = false) {
@@ -575,9 +513,11 @@ export function createFocusSummonController(ctx, options = {}) {
       const snoozeExpiring = work.hasSnoozed && work.nextSnoozeInMs <= 1200;
       const unblockedPending =
         work.hasUnblockedReadyWaitingIdle ?? work.hasReadyWaitingIdle ?? work.hasWaitingIdle;
+      const needsUnpinnedProbe = hudSync.needsUnpinnedProbe(beforeSnap, cfg);
       const inQuietSleepNow = isQuietSleepActive({ cfg, now: tickNow, sceneBypassUntil });
-      const needsSceneGuard = !inQuietSleepNow && (unblockedPending || snoozeExpiring);
-      const needsGuardEval = needsSceneGuard || (inQuietSleepNow && (unblockedPending || snoozeExpiring));
+      const needsSceneGuard = !inQuietSleepNow && (unblockedPending || snoozeExpiring || needsUnpinnedProbe);
+      const needsGuardEval =
+        needsSceneGuard || (inQuietSleepNow && (unblockedPending || snoozeExpiring || needsUnpinnedProbe));
       const reconcileTargetBefore = cfg.enableNativeBridge ? sm.getReconcileCandidateInfo() : null;
       const needsReconcileProbe = reconcileTargetBefore !== null;
 
@@ -620,10 +560,12 @@ export function createFocusSummonController(ctx, options = {}) {
 
       // 若本轮未执行物理硬件探测（如缓刑在异步探测期间刚好到期），强制传 idleMs=0 仅转态不拉窗，待下一拍实测场景与停手缓冲
       const effectiveIdleMs = needsSceneGuard ? idleMs : 0;
+      const hudAvailable = isPreviewHudAvailable(previewHud, cfg);
       const effects = sm.evaluateTick({
         idleMs: effectiveIdleMs,
         sceneDecision,
         windowState,
+        hudAvailable,
         now: evalNow,
       });
 
@@ -685,7 +627,7 @@ export function createFocusSummonController(ctx, options = {}) {
         }
       }
 
-      syncPreviewHud(afterSnap, effectiveIdleMs, sceneDecision, cfg);
+      hudSync.syncHud(afterSnap, effectiveIdleMs, sceneDecision, cfg, windowState, evalNow);
       const mutated =
         effects.length > 0 ||
         sceneChanged ||
@@ -735,6 +677,8 @@ export function createFocusSummonController(ctx, options = {}) {
       reconcileCandidate: cfg.enableNativeBridge ? sm.getReconcileCandidate() : null,
     });
     if (desiredMode === schedulerMode) return;
+    hudSync.dispose();
+    preFocusSessionId = null;
     if (schedulerTimer !== null) {
       clearInterval(schedulerTimer);
       schedulerTimer = null;
@@ -746,7 +690,7 @@ export function createFocusSummonController(ctx, options = {}) {
       }, intervalMs);
       if (typeof schedulerTimer.unref === "function") schedulerTimer.unref();
     } else {
-      syncPreviewHudHideIfNone();
+      hudSync.hideIfNone();
     }
   }
 
@@ -788,7 +732,7 @@ export function createFocusSummonController(ctx, options = {}) {
     const removedCount = pruneOrphanPinnedSessions({ ctx, sm, now });
     if (removedCount > 0) {
       bumpStateVersion();
-      syncPreviewHudHideIfNone(now);
+      hudSync.hideIfNone(now);
       if (persist) persistence.schedulePersist({ urgent: false });
       syncScheduler();
       if (broadcast) broadcastState({ immediate: true });
@@ -902,6 +846,7 @@ export function createFocusSummonController(ctx, options = {}) {
         metrics.recordArchive(reqNow);
       }
     } else {
+      hudSync.onPinned(sessionId);
       policySync.markPinned(sessionId);
       result = sm.pinSession(sessionId, meta, reqNow);
       if (result?.ok && !result.alreadyPinned) {
@@ -917,7 +862,7 @@ export function createFocusSummonController(ctx, options = {}) {
     }
 
     persistence.flushPersistSync();
-    syncPreviewHudHideIfNone();
+    hudSync.hideIfNone();
     const effectResults = await runEffects(result.effects || []);
     syncScheduler();
     const bridgeStatus = await refreshBridgeStatus(false);
@@ -1117,7 +1062,7 @@ export function createFocusSummonController(ctx, options = {}) {
 
     bumpStateVersion();
     persistence.flushPersistSync();
-    syncPreviewHudHideIfNone();
+    hudSync.hideIfNone();
     const effectResults = await runEffects(result.effects || []);
     syncScheduler();
     const bridgeStatus = await refreshBridgeStatus(false);
@@ -1156,10 +1101,8 @@ export function createFocusSummonController(ctx, options = {}) {
     }
     if (!updated.enabled) {
       windowOps.onGlobalPause({ broadcast: false });
-      previewHud?.hide?.({ resetDismiss: true });
-    } else if (updated.enableNativeHud === false) {
-      previewHud?.hide?.({ resetDismiss: true });
     }
+    hudSync.onConfigUpdated(updated);
     const hasPatch = Object.keys(patch).length > 0;
     if (hasPatch) {
       bumpStateVersion();
@@ -1231,7 +1174,7 @@ export function createFocusSummonController(ctx, options = {}) {
         metrics.recordResponse(now - beforeEntry.summonedAt);
       }
     }
-    syncPreviewHudHideIfNone(now);
+    hudSync.hideIfNone(now);
     const diff = diffSessionTransition(beforeEntry, afterEntry, beforeSnap, afterSnap);
     const hasMeaningfulChange = effects.length > 0 || diff.hasMeaningfulChange;
     if (!hasMeaningfulChange) {
@@ -1269,6 +1212,7 @@ export function createFocusSummonController(ctx, options = {}) {
     const meta = resolveSessionMeta(ctx, session, sessionId);
     policySync.maybeAutoPin(sessionId, event, meta);
     dispatchSessionEvent(sessionId, event, meta);
+    hudSync.onUnpinnedSessionEvent(sessionId, event, meta);
   }
 
   function onAgentError(payloadOrSession, maybeEvent) {
@@ -1283,7 +1227,7 @@ export function createFocusSummonController(ctx, options = {}) {
       bumpStateVersion();
     }
     persistence.flushPersistSync();
-    syncPreviewHudHideIfNone();
+    hudSync.hideIfNone();
     await runEffects(res.effects || []);
     syncScheduler();
     if (changed) {
@@ -1318,6 +1262,8 @@ export function createFocusSummonController(ctx, options = {}) {
     } catch {
       // 忽略 HUD 回收异常
     }
+    hudSync.dispose();
+    preFocusSessionId = null;
     if (schedulerTimer !== null) {
       clearInterval(schedulerTimer);
       schedulerTimer = null;

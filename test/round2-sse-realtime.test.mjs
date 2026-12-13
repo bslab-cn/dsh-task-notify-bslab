@@ -284,6 +284,7 @@ test("SSE 多客户端实时广播（<50ms）、单调版本号与高频摘要�
     stateFile: null,
     bridge: createMockBridge({ idleMs: 3000 }),
     sseThrottleMs: 60,
+    config: { previewLeadMs: 0 },
   });
   const cleanup = controller.start();
   const srv = await startRouteServer(routes);

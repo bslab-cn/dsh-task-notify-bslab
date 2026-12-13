@@ -13,6 +13,7 @@ struct HudCommand: Decodable, Sendable {
     var totalMs: Int?
     var snoozeMinutes: Int?
     var waitingSince: Int64?
+    var staticMode: Bool?
 }
 
 // MARK: - 零焦点劫持悬浮面板
@@ -232,11 +233,12 @@ final class PreviewHudController: NSObject {
         let title = (cmd.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let displayTitle = title.isEmpty ? (currentSessionId.isEmpty ? "督办线程" : currentSessionId) : title
         let badge = HudLayout.reasonBadgeText(cmd.reason)
+        let isStatic = cmd.staticMode == true
         let totalMs = max(1, cmd.totalMs ?? 2000)
         let remMs = max(0, cmd.remainingMs ?? totalMs)
         let remSec = Double(remMs) / 1000.0
         let secText = String(format: "%.1f", remSec)
-        let progress = HudLayout.clampProgress(remainingMs: remMs, totalMs: totalMs)
+        let progress: CGFloat = isStatic ? 1.0 : HudLayout.clampProgress(remainingMs: remMs, totalMs: totalMs)
 
         let dotColor: NSColor
         switch cmd.reason ?? "" {
@@ -247,9 +249,17 @@ final class PreviewHudController: NSObject {
         dotView.layer?.backgroundColor = dotColor.cgColor
         progressFill.layer?.backgroundColor = dotColor.withAlphaComponent(0.90).cgColor
 
-        titleLabel.stringValue = "📌 \(displayTitle) · \(badge)"
+        if displayTitle.hasPrefix("💡") {
+            titleLabel.stringValue = "\(displayTitle) · \(badge)"
+        } else if isStatic {
+            titleLabel.stringValue = "💡 未督办待批 · \(displayTitle) · \(badge)"
+        } else {
+            titleLabel.stringValue = "📌 \(displayTitle) · \(badge)"
+        }
         let detailText = (cmd.detail ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if remMs > 0 {
+        if isStatic {
+            subtitleLabel.stringValue = "未点亮督办 · 不自动拉窗\(detailText.isEmpty ? "" : " · \(detailText)")"
+        } else if remMs > 0 {
             subtitleLabel.stringValue = "停手 \(secText)s 后自动拉至主屏\(detailText.isEmpty ? "" : " · \(detailText)")"
         } else {
             subtitleLabel.stringValue = "即将自动拉至主屏\(detailText.isEmpty ? "" : " · \(detailText)")"

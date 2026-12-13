@@ -57,6 +57,58 @@ window.__ModuleLoader__.load({
       }
     }
 
+    const PRIORITY_DETAIL_REASONS = new Set(["approval", "question", "error"]);
+
+    function truncateDisplaySummary(text, maxLen = 140) {
+      if (text.length <= maxLen) return text;
+      return `${text.slice(0, maxLen - 1)}…`;
+    }
+
+    function selectDisplaySummary(session) {
+      if (!session || typeof session !== "object") return "";
+      const reason = typeof session.triggerReason === "string" ? session.triggerReason.trim() : "";
+      const detail = typeof session.triggerDetail === "string" ? session.triggerDetail.trim() : "";
+      const summary = typeof session.lastSummary === "string" ? session.lastSummary.trim() : "";
+      if (PRIORITY_DETAIL_REASONS.has(reason)) {
+        if (detail && summary && detail !== summary) {
+          return truncateDisplaySummary(`${detail} · ${summary}`, 140);
+        }
+        return truncateDisplaySummary(detail || summary, 140);
+      }
+      return truncateDisplaySummary(summary || detail, 140);
+    }
+
+    function resolveCurrentWorkspaceSessionId(uiWorkspace) {
+      if (!uiWorkspace || typeof uiWorkspace !== "object") return null;
+      try {
+        const fromGetter =
+          (typeof uiWorkspace.getActiveSessionId === "function" && uiWorkspace.getActiveSessionId()) ||
+          (typeof uiWorkspace.getCurrentSessionId === "function" && uiWorkspace.getCurrentSessionId()) ||
+          null;
+        if (typeof fromGetter === "string" && fromGetter.trim()) return fromGetter.trim();
+        const direct =
+          uiWorkspace.activeSessionId ??
+          uiWorkspace.currentSessionId ??
+          uiWorkspace.selectedSessionId ??
+          uiWorkspace.sessionId ??
+          null;
+        if (typeof direct === "string" && direct.trim()) return direct.trim();
+        if (typeof uiWorkspace.getSnapshot === "function") {
+          const snap = uiWorkspace.getSnapshot();
+          const fromSnap = snap?.activeSessionId ?? snap?.currentSessionId ?? snap?.sessionId ?? null;
+          if (typeof fromSnap === "string" && fromSnap.trim()) return fromSnap.trim();
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    }
+
+    function shouldShowSwitchSessionButton(activeSessionId, currentWorkspaceSessionId) {
+      if (!currentWorkspaceSessionId) return true;
+      return activeSessionId !== currentWorkspaceSessionId;
+    }
+
     function formatCountdownText(ms) {
       const totalSec = Math.max(0, Math.ceil((Number(ms) || 0) / 1000));
       if (totalSec >= 60) {
@@ -348,7 +400,7 @@ window.__ModuleLoader__.load({
       const sessionTitle = session.title || session.sessionId;
       const title = `📌 督办：${sessionTitle}`;
       const reasonLabel = formatTriggerLabel(session.triggerReason);
-      const summary = session.lastSummary || session.triggerDetail || "等待处理";
+      const summary = selectDisplaySummary(session) || "等待处理";
       const body = summary === reasonLabel ? reasonLabel : `${reasonLabel} · ${summary}`;
 
       try {
@@ -610,7 +662,7 @@ window.__ModuleLoader__.load({
           flex-direction: column;
           justify-content: space-between;
           align-items: center;
-          padding: 12px 16px 18px;
+          padding: 52px 16px 18px;
           box-sizing: border-box;
         }
         .dsh-fs-banner,
@@ -633,6 +685,13 @@ window.__ModuleLoader__.load({
           justify-content: space-between;
           gap: 10px;
           border-color: rgba(59, 130, 246, 0.45);
+        }
+        .dsh-fs-banner-collapsed {
+          width: auto;
+          max-width: min(580px, calc(100vw - 32px));
+          padding: 6px 12px;
+          gap: 8px;
+          border-radius: 999px;
         }
         .dsh-fs-banner-info {
           display: flex;
@@ -1060,6 +1119,7 @@ window.__ModuleLoader__.load({
       let lastInstanceId = null;
       const retiredInstanceIds = new Set();
       let lastAutoOpenedKey = null;
+      let lastPreFocusedId = null;
       let pollTimer = null;
       let reconnectTimer = null;
       let reconnectAttempt = 0;
@@ -1302,6 +1362,10 @@ window.__ModuleLoader__.load({
         const nextHealth = data.health !== undefined ? data.health : state.health;
         const nextMetrics = data.metrics !== undefined ? data.metrics : state.metrics;
         const nextActiveId = nextSnap?.activeSummonedSessionId || null;
+        const preFocusSid =
+          typeof data.preFocusSessionId === "string" && data.preFocusSessionId.trim()
+            ? data.preFocusSessionId.trim()
+            : null;
         const nextActiveSession = nextActiveId
           ? nextSnap?.activeSession ||
             nextSnap?.pinnedSessions?.find((item) => item.sessionId === nextActiveId) ||
@@ -1311,12 +1375,23 @@ window.__ModuleLoader__.load({
           ? `${nextActiveId}:${nextActiveSession?.summonToken || nextActiveSession?.summonedAt || nextActiveSession?.waitingSince || ""}`
           : null;
 
-        if (shouldAutoOpenSummonedSession(prevActiveId, nextActiveId) && autoOpenKey !== lastAutoOpenedKey) {
-          lastAutoOpenedKey = autoOpenKey;
+        if (preFocusSid && preFocusSid !== lastPreFocusedId) {
+          lastPreFocusedId = preFocusSid;
           try {
-            ctx?.get?.("uiWorkspace")?.openSession?.(nextActiveId);
+            ctx?.get?.("uiWorkspace")?.openSession?.(preFocusSid);
           } catch {
             // 安全防御，避免宿主接口变化影响插件
+          }
+        }
+
+        if (shouldAutoOpenSummonedSession(prevActiveId, nextActiveId) && autoOpenKey !== lastAutoOpenedKey) {
+          lastAutoOpenedKey = autoOpenKey;
+          if (nextActiveId !== lastPreFocusedId) {
+            try {
+              ctx?.get?.("uiWorkspace")?.openSession?.(nextActiveId);
+            } catch {
+              // 安全防御，避免宿主接口变化影响插件
+            }
           }
 
           const isFallback = shouldUseFallbackAlerts({
@@ -1351,7 +1426,10 @@ window.__ModuleLoader__.load({
             playGentleSoundCue(resolveAudioContextCtor());
           }
         }
-        if (!nextActiveId) {
+        if (!nextActiveId && !preFocusSid) {
+          lastAutoOpenedKey = null;
+          lastPreFocusedId = null;
+        } else if (!nextActiveId) {
           lastAutoOpenedKey = null;
         }
         prevActiveId = nextActiveId;
@@ -1835,6 +1913,14 @@ window.__ModuleLoader__.load({
         const axRevoked = shouldWarnAccessibilityRevoked(snap.bridge, snap.snapshot);
         const bypassRemainingMs = useSceneBypassRemaining(snap.sceneBypassUntil);
         const hasBypassableDeferred = hasBypassableDeferredSession(snap.snapshot, snap.sceneGuard);
+        const [collapsedBannerKey, setCollapsedBannerKey] = ReactMod.useState(null);
+        const activeBannerKey = active
+          ? `${active.sessionId}:${active.summonToken || ""}`
+          : null;
+        const bannerCollapsed =
+          Boolean(activeBannerKey) &&
+          typeof collapsedBannerKey === "string" &&
+          collapsedBannerKey === activeBannerKey;
 
         if (!active && previews.length === 0 && !snap.toast && !pendingReturn && !overviewOpen) {
           return null;
@@ -1848,154 +1934,235 @@ window.__ModuleLoader__.load({
           }
         };
 
+        const currentWorkspaceSid = resolveCurrentWorkspaceSessionId(ctx.get?.("uiWorkspace"));
+        const showSwitchBtn = active ? shouldShowSwitchSessionButton(active.sessionId, currentWorkspaceSid) : false;
+        const activeSummaryText = active ? selectDisplaySummary(active) : "";
+
         const sortedOverviewSessions = overviewOpen ? sortSessionsForOverview(pinnedSessions) : [];
 
         return h(
           "div",
           { className: "dsh-fs-overlay-root" },
           active
-            ? h(
-                "div",
-                {
-                  className: "dsh-fs-banner",
-                  onMouseEnter: () => {
-                    if (snap.pendingReturn) {
-                      void store.postAction({ action: "cancelReturn" });
-                    }
-                  },
-                },
-                h(
+            ? bannerCollapsed
+              ? h(
                   "div",
-                  { className: "dsh-fs-banner-info" },
+                  {
+                    className: "dsh-fs-banner dsh-fs-banner-collapsed",
+                    onMouseEnter: () => {
+                      if (snap.pendingReturn) {
+                        void store.postAction({ action: "cancelReturn" });
+                      }
+                    },
+                  },
+                  h(
+                    "span",
+                    {
+                      className: "dsh-fs-badge",
+                      "data-reason": active.triggerReason || "turn-end",
+                    },
+                    formatTriggerLabel(active.triggerReason),
+                  ),
+                  h("span", { className: "dsh-fs-title" }, active.title || active.sessionId),
                   h(
                     "div",
-                    { className: "dsh-fs-banner-head" },
+                    { className: "dsh-fs-actions" },
                     h(
-                      "span",
+                      "button",
                       {
-                        className: "dsh-fs-badge",
-                        "data-reason": active.triggerReason || "turn-end",
+                        type: "button",
+                        className: "dsh-fs-btn",
+                        "data-fs-no-auto-cancel": "true",
+                        onClick: () =>
+                          void store.postAction({
+                            action: "dismiss",
+                            sessionId: active.sessionId,
+                          }),
                       },
-                      formatTriggerLabel(active.triggerReason),
+                      "↩️ 退回",
                     ),
-                    h("span", { className: "dsh-fs-title" }, active.title || active.sessionId),
-                    active.procrastinationWarning
-                      ? h(
-                          "span",
-                          { className: "dsh-fs-procrastination-pill" },
-                          `🔥 已连续缓刑 ${active.snoozeCount} 次`,
-                        )
-                      : null,
-                    formatSummonOriginText(active.summonOrigin)
-                      ? h(
-                          "span",
-                          { className: "dsh-fs-queue-pill", "data-origin": active.summonOrigin },
-                          formatSummonOriginText(active.summonOrigin),
-                        )
-                      : null,
-                    extraQueueCount > 0
-                      ? h(
-                          "span",
-                          { className: "dsh-fs-queue-pill" },
-                          `另有 ${extraQueueCount} 个待批`,
-                        )
-                      : null,
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-btn dsh-fs-btn-primary",
+                        "data-fs-no-auto-cancel": "true",
+                        onClick: () =>
+                          void store.postAction({
+                            action: "archive",
+                            sessionId: active.sessionId,
+                          }),
+                      },
+                      "✅ 归档",
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-btn",
+                        "data-fs-action": "expandBanner",
+                        title: "展开完整督办横幅",
+                        onClick: () => setCollapsedBannerKey(null),
+                      },
+                      "▾ 展开",
+                    ),
                   ),
-                  active.lastSummary || active.triggerDetail
-                    ? h(
-                        "div",
-                        { className: "dsh-fs-summary" },
-                        active.lastSummary || active.triggerDetail,
-                      )
-                    : null,
-                ),
-                h(
+                )
+              : h(
                   "div",
-                  { className: "dsh-fs-actions" },
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "dsh-fs-btn",
-                      onClick: () => openSession(active.sessionId),
+                  {
+                    className: "dsh-fs-banner",
+                    onMouseEnter: () => {
+                      if (snap.pendingReturn) {
+                        void store.postAction({ action: "cancelReturn" });
+                      }
                     },
-                    "🎯 切到该线程",
-                  ),
-                  active.summonOrigin !== "already_on_primary"
-                    ? h(
-                        "button",
+                  },
+                  h(
+                    "div",
+                    { className: "dsh-fs-banner-info" },
+                    h(
+                      "div",
+                      { className: "dsh-fs-banner-head" },
+                      h(
+                        "span",
                         {
-                          type: "button",
-                          className: "dsh-fs-btn",
-                          "data-fs-action": "keepOnPrimary",
-                          onClick: () =>
-                            void store.postAction({
-                              action: "keepOnPrimary",
-                              sessionId: active.sessionId,
-                            }),
+                          className: "dsh-fs-badge",
+                          "data-reason": active.triggerReason || "turn-end",
                         },
-                        "📌 留在主屏",
-                      )
-                    : null,
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "dsh-fs-btn",
-                      "data-fs-no-auto-cancel": "true",
-                      onClick: () =>
-                        void store.postAction({
-                          action: "dismiss",
-                          sessionId: active.sessionId,
-                        }),
-                    },
-                    "↩️ 退回副屏",
+                        formatTriggerLabel(active.triggerReason),
+                      ),
+                      h("span", { className: "dsh-fs-title" }, active.title || active.sessionId),
+                      active.procrastinationWarning
+                        ? h(
+                            "span",
+                            { className: "dsh-fs-procrastination-pill" },
+                            `🔥 已连续缓刑 ${active.snoozeCount} 次`,
+                          )
+                        : null,
+                      formatSummonOriginText(active.summonOrigin)
+                        ? h(
+                            "span",
+                            { className: "dsh-fs-queue-pill", "data-origin": active.summonOrigin },
+                            formatSummonOriginText(active.summonOrigin),
+                          )
+                        : null,
+                      extraQueueCount > 0
+                        ? h(
+                            "span",
+                            { className: "dsh-fs-queue-pill" },
+                            `另有 ${extraQueueCount} 个待批`,
+                          )
+                        : null,
+                    ),
+                    activeSummaryText
+                      ? h(
+                          "div",
+                          { className: "dsh-fs-summary" },
+                          activeSummaryText,
+                        )
+                      : null,
                   ),
                   h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "dsh-fs-btn dsh-fs-btn-warn",
-                      "data-fs-no-auto-cancel": "true",
-                      onClick: () =>
-                        void store.postAction({
-                          action: "snooze",
-                          sessionId: active.sessionId,
-                          minutes: snoozeMins,
-                        }),
-                    },
-                    `⏰ 缓刑 ${snoozeMins} 分钟`,
+                    "div",
+                    { className: "dsh-fs-actions" },
+                    showSwitchBtn
+                      ? h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "dsh-fs-btn",
+                            onClick: () => openSession(active.sessionId),
+                          },
+                          "🎯 切到该线程",
+                        )
+                      : null,
+                    active.summonOrigin !== "already_on_primary"
+                      ? h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "dsh-fs-btn",
+                            "data-fs-action": "keepOnPrimary",
+                            onClick: () =>
+                              void store.postAction({
+                                action: "keepOnPrimary",
+                                sessionId: active.sessionId,
+                              }),
+                          },
+                          "📌 留在主屏",
+                        )
+                      : null,
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-btn",
+                        "data-fs-no-auto-cancel": "true",
+                        onClick: () =>
+                          void store.postAction({
+                            action: "dismiss",
+                            sessionId: active.sessionId,
+                          }),
+                      },
+                      "↩️ 退回副屏",
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-btn dsh-fs-btn-warn",
+                        "data-fs-no-auto-cancel": "true",
+                        onClick: () =>
+                          void store.postAction({
+                            action: "snooze",
+                            sessionId: active.sessionId,
+                            minutes: snoozeMins,
+                          }),
+                      },
+                      `⏰ 缓刑 ${snoozeMins} 分钟`,
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-btn dsh-fs-btn-tomorrow",
+                        "data-fs-no-auto-cancel": "true",
+                        onClick: () =>
+                          void store.postAction({
+                            action: "snoozeTomorrow",
+                            sessionId: active.sessionId,
+                          }),
+                      },
+                      "🌙 明日再办",
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-btn dsh-fs-btn-primary",
+                        "data-fs-no-auto-cancel": "true",
+                        onClick: () =>
+                          void store.postAction({
+                            action: "archive",
+                            sessionId: active.sessionId,
+                          }),
+                      },
+                      "✅ 收尾归档",
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dsh-fs-btn",
+                        "data-fs-action": "collapseBanner",
+                        title: "折叠为迷你胶囊",
+                        onClick: () => setCollapsedBannerKey(activeBannerKey),
+                      },
+                      "▴ 收起",
+                    ),
                   ),
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "dsh-fs-btn dsh-fs-btn-tomorrow",
-                      "data-fs-no-auto-cancel": "true",
-                      onClick: () =>
-                        void store.postAction({
-                          action: "snoozeTomorrow",
-                          sessionId: active.sessionId,
-                        }),
-                    },
-                    "🌙 明日再办",
-                  ),
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "dsh-fs-btn dsh-fs-btn-primary",
-                      "data-fs-no-auto-cancel": "true",
-                      onClick: () =>
-                        void store.postAction({
-                          action: "archive",
-                          sessionId: active.sessionId,
-                        }),
-                    },
-                    "✅ 收尾归档",
-                  ),
-                ),
-              )
+                )
             : null,
           pendingReturn
             ? h(
@@ -2158,7 +2325,7 @@ window.__ModuleLoader__.load({
                           const detailText =
                             item.phase === "snoozed"
                               ? `缓刑剩余 ${formatCountdownText(item.snoozeRemainingMs)}`
-                              : item.lastSummary || item.triggerDetail || "静默护航中";
+                              : selectDisplaySummary(item) || "静默护航中";
 
                           return h(
                             "div",
@@ -2327,9 +2494,11 @@ window.__ModuleLoader__.load({
           autoReturnOnSubmit: true,
           autoReturnDelayMs: 1200,
           idleGuardMs: 2000,
+          previewLeadMs: 1200,
           snoozeMinutes: 5,
           procrastinationThreshold: 3,
           maxPinnedSessions: 2,
+          assistUnpinnedBlocking: true,
           enableWebNotification: true,
           enableSoundCue: false,
         };
@@ -2540,6 +2709,28 @@ window.__ModuleLoader__.load({
             h(
               "div",
               { className: "dsh-fs-row" },
+              h("span", null, "主屏拉窗前 HUD 预告"),
+              h(
+                "div",
+                { className: "dsh-fs-seg" },
+                [0, 800, 1200, 2000].map((ms) =>
+                  h(
+                    "button",
+                    {
+                      key: ms,
+                      type: "button",
+                      className: "dsh-fs-seg-btn",
+                      "data-active": String((cfg.previewLeadMs ?? 1200) === ms),
+                      onClick: () => void store.postConfig({ previewLeadMs: ms }),
+                    },
+                    ms === 0 ? "0s" : `${ms / 1000}s`,
+                  ),
+                ),
+              ),
+            ),
+            h(
+              "div",
+              { className: "dsh-fs-row" },
               h("span", null, "默认缓刑时长"),
               h(
                 "div",
@@ -2691,6 +2882,11 @@ window.__ModuleLoader__.load({
               `主屏原生防打字 HUD 浮条（绝不抢焦点${snap.hud?.binaryBuilt ? " · 已就绪" : ""}）`,
               "enableNativeHud",
               cfg.enableNativeHud !== false,
+            ),
+            renderToggleRow(
+              "未督办线程遇审批/提问阻塞时 HUD 轻提醒",
+              "assistUnpinnedBlocking",
+              cfg.assistUnpinnedBlocking !== false,
             ),
             renderToggleRow("锁屏 / 系统认证弹窗时避让", "avoidWhenLocked", cfg.avoidWhenLocked !== false),
             renderToggleRow("全屏应用运行时避让", "avoidWhenFullscreen", cfg.avoidWhenFullscreen !== false),
@@ -3160,6 +3356,9 @@ window.__ModuleLoader__.load({
     exports.createClientStore = createClientStore;
     exports.formatPhaseBadge = formatPhaseBadge;
     exports.formatTriggerLabel = formatTriggerLabel;
+    exports.selectDisplaySummary = selectDisplaySummary;
+    exports.resolveCurrentWorkspaceSessionId = resolveCurrentWorkspaceSessionId;
+    exports.shouldShowSwitchSessionButton = shouldShowSwitchSessionButton;
     exports.formatCountdownText = formatCountdownText;
     exports.formatResponseDuration = formatResponseDuration;
     exports.computePollIntervalMs = computePollIntervalMs;

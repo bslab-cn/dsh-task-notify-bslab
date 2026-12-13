@@ -277,7 +277,7 @@ test("B02｜A/B 排队且 B 等待审批：手动推回窗口解除 A 后，B �
     bridge,
     stateFile: null,
     now: () => now,
-    config: { idleGuardMs: 2000, summonGraceMs: 2500 },
+    config: { idleGuardMs: 2000, summonGraceMs: 2500, previewLeadMs: 0 },
   });
 
   try {
@@ -1176,7 +1176,7 @@ test("N04｜取消延迟退回不计 returnedAuto；/focus unpin 不误计 archi
     bridge,
     stateFile: null,
     now: () => now,
-    config: { autoReturnDelayMs: 80 },
+    config: { autoReturnDelayMs: 80, previewLeadMs: 0 },
   });
   ctrl.start();
   try {
@@ -1794,7 +1794,7 @@ test("N04 & N05 & N07 & N08 补强｜延迟退回精确记账、合并/失败不
     bridge,
     stateFile: null,
     now: () => now,
-    config: { autoReturnDelayMs: 40 },
+    config: { autoReturnDelayMs: 40, previewLeadMs: 0 },
   });
   try {
     ctrl.stateMachine.pinSession("n04-d", {}, now);

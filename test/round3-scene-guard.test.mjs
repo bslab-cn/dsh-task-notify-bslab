@@ -413,7 +413,7 @@ test("第3轮｜Host：会议中拦截 + SSE 广播暂避状态，会议结束�
   let clock = localAt(10, 0);
   const controller = createFocusSummonController(
     {},
-    { bridge, stateFile: null, now: () => clock, sseThrottleMs: 0 },
+    { bridge, stateFile: null, now: () => clock, sseThrottleMs: 0, config: { previewLeadMs: 0 } },
   );
 
   try {
@@ -474,7 +474,7 @@ test("第3轮｜Host：老版 mock bridge 无 probeTick 时平滑回退 idleMs�
   let clock = localAt(10, 0);
   const controller = createFocusSummonController(
     {},
-    { bridge, stateFile: null, now: () => clock, sseThrottleMs: 0 },
+    { bridge, stateFile: null, now: () => clock, sseThrottleMs: 0, config: { previewLeadMs: 0 } },
   );
   try {
     controller.stateMachine.pinSession("s1", { title: "线程" }, clock);
@@ -500,7 +500,7 @@ test("第3轮｜Host：免打扰时段即使无原生场景数据也静默暂缓
       stateFile: null,
       now: () => clock,
       sseThrottleMs: 0,
-      config: { quietHoursEnabled: true, quietHoursStart: "22:30", quietHoursEnd: "08:00" },
+      config: { quietHoursEnabled: true, quietHoursStart: "22:30", quietHoursEnd: "08:00", previewLeadMs: 0 },
     },
   );
   try {

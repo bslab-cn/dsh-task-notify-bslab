@@ -260,7 +260,7 @@ test("Step 2 & Step 3 & Step 6｜队列交接刷新 summonedAt / summonToken，�
   const ctrl = createFocusSummonController({}, {
     stateFile: null,
     now: () => now,
-    config: { idleGuardMs: 1000 },
+    config: { idleGuardMs: 1000, previewLeadMs: 0 },
     bridge: {
       async status() {
         return { ok: true, mode: "dual", accessibilityTrusted: true };
@@ -324,7 +324,7 @@ test("Step 2 & Step 6｜退避冷却期内 hasReadyWaitingIdle 为 false，跳�
   const ctrl = createFocusSummonController({}, {
     stateFile: null,
     now: () => now,
-    config: { idleGuardMs: 1000 },
+    config: { idleGuardMs: 1000, previewLeadMs: 0 },
     bridge: {
       async status() {
         return { ok: true, mode: "dual", accessibilityTrusted: true };

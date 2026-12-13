@@ -5,7 +5,7 @@
       config:
         enabled: true
         idleGuardMs: 2000
-        previewLeadMs: 3000
+        previewLeadMs: 1200
         snoozeMinutes: 5
         autoReturnDelayMs: 1200
         maxPinnedSessions: 2
@@ -15,6 +15,7 @@
         summonHeightRatio: 0.86
         enableNativeBridge: true
         enableNativeHud: true
+        assistUnpinnedBlocking: true
         # 防社死智能避让（锁屏 / 系统认证弹窗 / 全屏独占 / 会议录屏 / 免打扰时段）
         avoidWhenLocked: true
         avoidWhenFullscreen: true
