@@ -3,7 +3,7 @@ import Foundation
 
 // MARK: - 双向 NDJSON 协议结构
 
-struct HudCommand: Decodable {
+struct HudCommand: Decodable, Sendable {
     var cmd: String
     var sessionId: String?
     var title: String?
@@ -74,7 +74,7 @@ func emitEventJSON(_ obj: [String: Any]) {
           let str = String(data: data, encoding: .utf8) else {
         return
     }
-    FileHandle.standardOutput.write(Data((str + "\n").utf8))
+    try? FileHandle.standardOutput.write(contentsOf: Data((str + "\n").utf8))
     fflush(stdout)
 }
 
@@ -355,6 +355,7 @@ final class HudAppDelegate: NSObject, NSApplicationDelegate {
     private var controller: PreviewHudController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGPIPE, SIG_IGN)
         NSApp.setActivationPolicy(.accessory)
         let ctrl = PreviewHudController()
         self.controller = ctrl
@@ -373,11 +374,11 @@ final class HudAppDelegate: NSObject, NSApplicationDelegate {
                       let cmd = try? JSONDecoder().decode(HudCommand.self, from: data) else {
                     continue
                 }
-                Task { @MainActor in
+                DispatchQueue.main.async {
                     ctrl.applyCommand(cmd)
                 }
             }
-            Task { @MainActor in
+            DispatchQueue.main.async {
                 NSApp.terminate(nil)
             }
         }

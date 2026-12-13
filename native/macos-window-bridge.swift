@@ -298,6 +298,13 @@ enum FocusSummonBridgeCLI {
                 into: primaryVisible
             )
 
+            var fsRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fsRef) == .success,
+               let isFullScreen = fsRef as? Bool, isFullScreen {
+                _ = AXUIElementSetAttributeValue(win, "AXFullScreen" as CFString, kCFBooleanFalse)
+                usleep(120_000)
+            }
+
             let writeOk = writeAXRect(win, rect: targetRect)
             let verifiedFrame = readAXRect(win)
             let onPrimaryAfter = verifiedFrame.flatMap { screenContaining(rect: $0, primaryHeight: primaryHeight) }
@@ -980,15 +987,10 @@ enum FocusSummonBridgeCLI {
         return (value as! AXUIElement)
     }
 
-    static func windowArea(_ win: AXUIElement) -> CGFloat {
-        guard let rect = readAXRect(win) else { return 0 }
-        return rect.width * rect.height
-    }
-
     /// 多窗精准锚定：优先聚焦 / 主窗口中的标准大窗，否则取面积最大的标准主窗口，防止误挪小浮窗
-    static func primaryAXWindow(of pid: Int32) -> AXUIElement? {
+    static func primaryAXWindow(of pid: Int32, messagingTimeout: Float = 0.8) -> AXUIElement? {
         let appElem = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appElem, 0.8)
+        AXUIElementSetMessagingTimeout(appElem, messagingTimeout)
 
         let focused = copyWindowAttribute(appElem, kAXFocusedWindowAttribute)
         let mainWin = copyWindowAttribute(appElem, kAXMainWindowAttribute)
@@ -1005,8 +1007,9 @@ enum FocusSummonBridgeCLI {
 
         var best: AXUIElement? = nil
         var bestArea: CGFloat = 0
-        for elem in windows where isStandardMainWindow(elem) {
-            let area = windowArea(elem)
+        for elem in windows {
+            guard let rect = standardMainWindowRect(elem) else { continue }
+            let area = rect.width * rect.height
             if best == nil || area > bestArea {
                 best = elem
                 bestArea = area
@@ -1021,23 +1024,29 @@ enum FocusSummonBridgeCLI {
         return windows.first
     }
 
-    /// 标准主窗口：角色为窗口、子角色缺省或为标准窗口，且宽 >= 320、高 >= 240
-    static func isStandardMainWindow(_ win: AXUIElement) -> Bool {
+    /// 标准主窗口：角色为窗口、子角色缺省或为标准窗口，且宽 >= 320、高 >= 240；返回单次读取的矩形
+    static func standardMainWindowRect(_ win: AXUIElement) -> CGRect? {
         var roleRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(win, kAXRoleAttribute as CFString, &roleRef) == .success,
            let role = roleRef as? String,
            role != (kAXWindowRole as String) {
-            return false
+            return nil
         }
         var subroleRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subroleRef) == .success,
            let subrole = subroleRef as? String,
            !subrole.isEmpty,
            subrole != (kAXStandardWindowSubrole as String) {
-            return false
+            return nil
         }
-        guard let rect = readAXRect(win) else { return false }
-        return rect.width >= 320 && rect.height >= 240
+        guard let rect = readAXRect(win), rect.width >= 320 && rect.height >= 240 else {
+            return nil
+        }
+        return rect
+    }
+
+    static func isStandardMainWindow(_ win: AXUIElement) -> Bool {
+        standardMainWindowRect(win) != nil
     }
 
     static func isWindowMinimized(_ win: AXUIElement) -> Bool {
@@ -1075,7 +1084,7 @@ enum FocusSummonBridgeCLI {
         snapshot["dshHidden"] = dshApp.isHidden
         snapshot["dshIsFrontmost"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == dshApp.processIdentifier
 
-        guard trusted, let win = primaryAXWindow(of: pid), let rect = readAXRect(win) else {
+        guard trusted, let win = primaryAXWindow(of: pid, messagingTimeout: 0.25), let rect = readAXRect(win) else {
             return snapshot
         }
         snapshot["dshHasWindow"] = true

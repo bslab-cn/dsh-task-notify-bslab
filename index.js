@@ -139,6 +139,7 @@ export function createFocusSummonController(ctx, options = {}) {
   let reconcileCount = 0;
   let cachedBridgeStatus = null;
   let cachedBridgeAt = 0;
+  let inFlightBridgeStatus = null;
   let lastAccessibilityTrusted = null;
   let accessibilityChangeCount = 0;
   let lastSceneDecision = null;
@@ -251,12 +252,17 @@ export function createFocusSummonController(ctx, options = {}) {
     bumpStateVersion,
     broadcastState,
     onSummonSucceeded: (effect) => {
-      const origin =
-        effect.type === "focus_session" && effect.reason === "already_on_primary"
-          ? "already_on_primary"
-          : effect.manual
-            ? "manual"
-            : "auto_moved";
+      let origin;
+      if (effect.type === "focus_session") {
+        if (effect.reason === "already_on_primary") {
+          origin = "already_on_primary";
+        } else {
+          const activeOrigin = sm.getSnapshot(nowFn()).activeSession?.summonOrigin;
+          origin = activeOrigin === "already_on_primary" ? "already_on_primary" : "auto_moved";
+        }
+      } else {
+        origin = effect.manual ? "manual" : "auto_moved";
+      }
       metrics.recordSummon({ origin }, nowFn());
     },
     onSummonFailed: (effect, bridgeRes) => {
@@ -416,11 +422,24 @@ export function createFocusSummonController(ctx, options = {}) {
       cachedBridgeAt = now;
       return cachedBridgeStatus;
     }
-    const status = await bridge.status();
-    cachedBridgeStatus = status;
-    cachedBridgeAt = nowFn();
-    observeAccessibilityTrusted(status?.accessibilityTrusted);
-    return cachedBridgeStatus;
+    if (inFlightBridgeStatus && !force) {
+      return inFlightBridgeStatus;
+    }
+    const pending = (async () => {
+      try {
+        const status = await bridge.status();
+        cachedBridgeStatus = status;
+        cachedBridgeAt = nowFn();
+        observeAccessibilityTrusted(status?.accessibilityTrusted);
+        return cachedBridgeStatus;
+      } finally {
+        if (inFlightBridgeStatus === pending) {
+          inFlightBridgeStatus = null;
+        }
+      }
+    })();
+    inFlightBridgeStatus = pending;
+    return pending;
   }
 
   async function probeHardwareForTick({ needsSceneGuard, needsReconcileProbe, cfg }) {
@@ -538,7 +557,7 @@ export function createFocusSummonController(ctx, options = {}) {
       const beforeSnap = sm.getSnapshot(tickNow);
       const work = sm.hasPendingWork(tickNow);
       const snoozeExpiring = work.hasSnoozed && work.nextSnoozeInMs <= 1200;
-      const needsSceneGuard = work.hasWaitingIdle || snoozeExpiring;
+      const needsSceneGuard = (work.hasReadyWaitingIdle ?? work.hasWaitingIdle) || snoozeExpiring;
       const reconcileTargetBefore = cfg.enableNativeBridge ? sm.getReconcileCandidateInfo() : null;
       const needsReconcileProbe = reconcileTargetBefore !== null;
 
@@ -1020,7 +1039,11 @@ export function createFocusSummonController(ctx, options = {}) {
       }
     } else if (action === "dismiss" || action === "return") {
       if (targetSid && snap.pinnedSessions.some((s) => s.sessionId === targetSid)) {
-        result = sm.dismissToSidecar(targetSid, { snooze: Boolean(body.snooze) }, nowFn());
+        result = sm.dismissToSidecar(targetSid, { snooze: Boolean(body.snooze) }, actNow);
+        if (Boolean(body.snooze) && result?.ok) {
+          metrics.recordSnooze({ sessionId: targetSid, title: beforeEntry?.title || targetSid }, actNow);
+          policySync.emitProcrastinationSignal(targetSid, result.snoozeCount, actNow);
+        }
       } else {
         const bridgeRes = await executeReturnWindow({ manual: true });
         bumpStateVersion();
@@ -1072,7 +1095,7 @@ export function createFocusSummonController(ctx, options = {}) {
       return;
     }
 
-    const patch = pickConfigPatch(body);
+    const patch = pickConfigPatch(body, { allowFilePaths: false });
     const updated = sm.updateConfig(patch);
     for (const key of Object.keys(patch)) {
       userConfig[key] = updated[key];
