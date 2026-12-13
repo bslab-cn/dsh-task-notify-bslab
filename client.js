@@ -129,6 +129,22 @@ window.__ModuleLoader__.load({
       return `🔇 场景暂避中：${formatSceneBlockedLabel(sceneGuard.blockedReason)}`;
     }
 
+    function formatCircuitNotice(health, nowMs = Date.now()) {
+      const bridgeHealth = health && typeof health === "object" ? health.bridge : null;
+      if (!bridgeHealth || bridgeHealth.circuitState !== "open") return "";
+      const remainMs = Math.max(0, (Number(bridgeHealth.openUntil) || 0) - (Number(nowMs) || 0));
+      const failures = Number(bridgeHealth.consecutiveFailures) || 0;
+      const remainText = remainMs > 0 ? `，约 ${formatCountdownText(remainMs)}后自动探测恢复` : "，即将自动探测恢复";
+      return `⚡ 原生调度桥连续异常 ${failures} 次，已暂时熔断${remainText}`;
+    }
+
+    function shouldWarnAccessibilityRevoked(bridge, snapshot) {
+      if (!bridge || typeof bridge !== "object") return false;
+      if (bridge.accessibilityTrusted !== false) return false;
+      const pinned = Array.isArray(snapshot?.pinnedSessions) ? snapshot.pinnedSessions : [];
+      return pinned.length > 0;
+    }
+
     const QUIET_HOURS_PRESETS = [
       { start: "22:30", end: "08:00" },
       { start: "23:00", end: "07:00" },
@@ -273,6 +289,26 @@ window.__ModuleLoader__.load({
           border: 1px solid rgba(100, 116, 139, 0.4);
           background: rgba(100, 116, 139, 0.12);
           color: var(--dsw-alias-label-secondary, inherit);
+        }
+        .dsh-fs-alert {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          flex-wrap: wrap;
+          font-size: 12px;
+          padding: 8px 10px;
+          border-radius: 8px;
+          border: 1px solid rgba(239, 68, 68, 0.5);
+          background: rgba(239, 68, 68, 0.12);
+          color: var(--dsw-alias-label-primary, inherit);
+          pointer-events: auto;
+        }
+        .dsh-fs-overlay-root > .dsh-fs-alert {
+          width: min(860px, calc(100vw - 32px));
+          margin-top: 8px;
+          box-sizing: border-box;
+          background: var(--dsw-alias-bg-elevated, rgba(28, 30, 36, 0.94));
         }
         .dsh-fs-section-title {
           font-size: 12px;
@@ -651,6 +687,7 @@ window.__ModuleLoader__.load({
         hud: null,
         sceneGuard: null,
         pendingReturn: null,
+        health: null,
         overviewOpen: false,
         toast: null,
         loading: false,
@@ -782,6 +819,7 @@ window.__ModuleLoader__.load({
         const nextSceneGuard = data.sceneGuard !== undefined ? data.sceneGuard : state.sceneGuard;
         const nextPendingReturn =
           data.pendingReturn !== undefined ? data.pendingReturn : state.pendingReturn;
+        const nextHealth = data.health !== undefined ? data.health : state.health;
         const nextActiveId = nextSnap?.activeSummonedSessionId || null;
 
         if (shouldAutoOpenSummonedSession(prevActiveId, nextActiveId)) {
@@ -799,6 +837,7 @@ window.__ModuleLoader__.load({
           hud: nextHud,
           sceneGuard: nextSceneGuard,
           pendingReturn: nextPendingReturn,
+          health: nextHealth,
           lastVersion,
         };
         notify();
@@ -948,6 +987,13 @@ window.__ModuleLoader__.load({
             body: JSON.stringify(payload),
           });
           applyPayload(data);
+          if (payload.action === "resetBridge") {
+            showToast(
+              data?.health?.bridge?.circuitState === "open"
+                ? "调度桥仍未恢复，请稍后再试"
+                : "已重置原生调度桥，调度恢复正常",
+            );
+          }
           if (payload.action === "testSummon" || payload.action === "testReturn") {
             if (data?.bridgeRes?.ok) {
               showToast(
@@ -1159,6 +1205,7 @@ window.__ModuleLoader__.load({
         const overviewOpen = Boolean(snap.overviewOpen);
         const snoozeMins = cfg.snoozeMinutes ?? 5;
         const extraQueueCount = Math.max(0, queue.length - 1);
+        const axRevoked = shouldWarnAccessibilityRevoked(snap.bridge, snap.snapshot);
 
         if (!active && previews.length === 0 && !snap.toast && !pendingReturn && !overviewOpen) {
           return null;
@@ -1320,6 +1367,22 @@ window.__ModuleLoader__.load({
               )
             : null,
           snap.toast ? h("div", { className: "dsh-fs-toast" }, snap.toast) : null,
+          axRevoked
+            ? h(
+                "div",
+                { className: "dsh-fs-alert", "data-kind": "ax-revoked" },
+                h("span", null, "⚠️ 辅助功能权限已被撤销，督办线程暂时无法自动挑窗"),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dsh-fs-btn dsh-fs-btn-warn",
+                    onClick: () => void store.postAction({ action: "requestAccessibility" }),
+                  },
+                  "一键去授权",
+                ),
+              )
+            : null,
           previews.length > 0
             ? h(
                 "div",
@@ -1582,6 +1645,8 @@ window.__ModuleLoader__.load({
               : "待机";
 
         const sceneGuardText = formatSceneGuardText(snap.sceneGuard);
+        const circuitNotice = formatCircuitNotice(snap.health);
+        const axRevokedInSettings = shouldWarnAccessibilityRevoked(bridge, snap.snapshot);
         const quietStart = isValidHHMM(cfg.quietHoursStart) ? cfg.quietHoursStart : "22:30";
         const quietEnd = isValidHHMM(cfg.quietHoursEnd) ? cfg.quietHoursEnd : "08:00";
 
@@ -1645,6 +1710,38 @@ window.__ModuleLoader__.load({
           h(
             "div",
             { className: "dsh-fs-settings-grid" },
+            circuitNotice
+              ? h(
+                  "div",
+                  { className: "dsh-fs-alert", "data-kind": "circuit-open" },
+                  h("span", null, circuitNotice),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "dsh-fs-btn dsh-fs-btn-primary",
+                      onClick: () => void store.postAction({ action: "resetBridge" }),
+                    },
+                    "🔄 立即恢复调度桥",
+                  ),
+                )
+              : null,
+            axRevokedInSettings
+              ? h(
+                  "div",
+                  { className: "dsh-fs-alert", "data-kind": "ax-revoked" },
+                  h("span", null, "⚠️ 辅助功能权限已被撤销，当前督办线程无法自动挑至主屏"),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "dsh-fs-btn dsh-fs-btn-warn",
+                      onClick: () => void store.postAction({ action: "requestAccessibility" }),
+                    },
+                    "一键去授权",
+                  ),
+                )
+              : null,
             h(
               "div",
               { className: "dsh-fs-row" },
@@ -2039,6 +2136,8 @@ window.__ModuleLoader__.load({
     exports.isEditableEventTarget = isEditableEventTarget;
     exports.matchFocusShortcut = matchFocusShortcut;
     exports.sortSessionsForOverview = sortSessionsForOverview;
+    exports.formatCircuitNotice = formatCircuitNotice;
+    exports.shouldWarnAccessibilityRevoked = shouldWarnAccessibilityRevoked;
 
     return module.exports;
   },

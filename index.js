@@ -3,7 +3,15 @@
  * 监听 DSH session/event，维护督办状态机，挂载强鉴权 HTTP 路由与零空转调度器，调用 macOS 原生窗口桥。
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -20,6 +28,56 @@ export const inject = [];
 
 const MAX_BODY_BYTES = 64 * 1024;
 const BRIDGE_STATUS_TTL_MS = 8000;
+const DEFAULT_BODY_TIMEOUT_MS = 5000;
+const MAX_SESSION_ID_LENGTH = 200;
+const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+function firstHeaderValue(value) {
+  if (Array.isArray(value)) return value.length > 0 ? value[0] : undefined;
+  return value;
+}
+
+/**
+ * 同源校验（防跨站请求伪造）：
+ * - 未携带 Origin（同源导航或本机脚本）放行；
+ * - 沙箱跨域产生的字面量 "null" 拒绝；
+ * - 放行 dsh-app:// 协议、本机回环主机名，以及与 Host 头完全一致的源。
+ */
+export function isAllowedOrigin(originHeader, hostHeader) {
+  const origin = firstHeaderValue(originHeader);
+  if (origin === undefined || origin === null) return true;
+  const raw = String(origin).trim();
+  if (raw === "") return true;
+  if (raw.toLowerCase() === "null") return false;
+  if (raw.toLowerCase().startsWith("dsh-app://")) return true;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase())) return true;
+  const host = firstHeaderValue(hostHeader);
+  if (typeof host === "string" && host.trim() && parsed.host.toLowerCase() === host.trim().toLowerCase()) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 会话编号净洁校验：禁止控制字符，去除首尾空白后长度须在 1..200 之间。
+ * 合法时返回规范化后的字符串，否则返回 null。
+ */
+export function sanitizeSessionId(raw) {
+  if (typeof raw !== "string" && typeof raw !== "number") return null;
+  const str = String(raw);
+  if (CONTROL_CHAR_PATTERN.test(str)) return null;
+  const trimmed = str.trim();
+  if (trimmed.length < 1 || trimmed.length > MAX_SESSION_ID_LENGTH) return null;
+  return trimmed;
+}
 
 export function checkDshConnectionRejection(connection, req) {
   if (!connection) return 401;
@@ -48,31 +106,91 @@ export function guardDshRouteHandler(connection, handler) {
   };
 }
 
-function sendJson(res, statusCode, payload) {
+function sendJson(res, statusCode, payload, extraHeaders = null) {
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    ...(extraHeaders || {}),
   });
   res.end(JSON.stringify(payload));
 }
 
-function readJsonBody(req) {
+/**
+ * HTTP 方法强校验：未提供 method 时放行（兼容极简测试替身），显式不匹配时返回 405。
+ * 返回 true 表示已拒绝并写回响应。
+ */
+function rejectDisallowedMethod(req, res, allowed) {
+  const raw = req?.method;
+  if (raw === undefined || raw === null || raw === "") return false;
+  const method = String(raw).trim().toUpperCase();
+  if (method === allowed) return false;
+  sendJson(res, 405, { ok: false, error: "method_not_allowed" }, { Allow: allowed });
+  return true;
+}
+
+/** 写操作路由的同源校验，返回 true 表示已拒绝并写回 403。 */
+function rejectForbiddenOrigin(req, res) {
+  const headers = req?.headers && typeof req.headers === "object" ? req.headers : {};
+  if (isAllowedOrigin(headers.origin, headers.host)) return false;
+  sendJson(res, 403, { ok: false, error: "forbidden_origin" });
+  return true;
+}
+
+/** 将请求体读取异常映射为标准 HTTP 状态码。 */
+function sendBodyError(res, err) {
+  const code = err?.message;
+  if (code === "payload_too_large") {
+    sendJson(res, 413, { ok: false, error: "payload_too_large" });
+  } else if (code === "request_timeout") {
+    sendJson(res, 408, { ok: false, error: "request_timeout" });
+  } else {
+    sendJson(res, 400, { ok: false, error: "invalid_json" });
+  }
+}
+
+function readJsonBody(req, { timeoutMs = DEFAULT_BODY_TIMEOUT_MS } = {}) {
   return new Promise((resolve, reject) => {
     if (req && req.body && typeof req.body === "object") {
       resolve(req.body);
       return;
     }
+    if (!req || typeof req.on !== "function") {
+      resolve({});
+      return;
+    }
     const chunks = [];
     let total = 0;
     let settled = false;
+    let watchdog = null;
+
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (watchdog !== null) {
+        clearTimeout(watchdog);
+        watchdog = null;
+      }
+      fn(value);
+    };
+
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      // 读取看门狗：防止慢速请求体长期占用连接
+      watchdog = setTimeout(() => {
+        watchdog = null;
+        settle(reject, new Error("request_timeout"));
+      }, timeoutMs);
+      if (typeof watchdog.unref === "function") {
+        watchdog.unref();
+      }
+    }
 
     req.on("data", (chunk) => {
       if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
       total += buf.length;
       if (total > MAX_BODY_BYTES) {
-        settled = true;
-        reject(new Error("payload_too_large"));
+        chunks.length = 0;
+        settle(reject, new Error("payload_too_large"));
         return;
       }
       chunks.push(buf);
@@ -80,24 +198,21 @@ function readJsonBody(req) {
 
     req.on("end", () => {
       if (settled) return;
-      settled = true;
       const raw = Buffer.concat(chunks).toString("utf8").trim();
       if (!raw) {
-        resolve({});
+        settle(resolve, {});
         return;
       }
       try {
         const parsed = JSON.parse(raw);
-        resolve(parsed && typeof parsed === "object" ? parsed : {});
+        settle(resolve, parsed && typeof parsed === "object" ? parsed : {});
       } catch {
-        reject(new Error("invalid_json"));
+        settle(reject, new Error("invalid_json"));
       }
     });
 
     req.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
+      settle(reject, err);
     });
   });
 }
@@ -106,15 +221,53 @@ function getDefaultStateFile() {
   return path.join(os.homedir(), ".dsh", "focus-summon", "state.json");
 }
 
+/**
+ * 读取持久化快照。文件损坏（JSON 解析失败或顶层非对象）时自动备份现场，
+ * 返回 { snapshot, recovery }，绝不抛异常、不默默销毁损坏文件。
+ */
 function readPersistedSnapshot(stateFile) {
+  if (!stateFile) return { snapshot: null, recovery: null };
+  let raw;
   try {
-    if (!stateFile || !existsSync(stateFile)) return null;
-    const raw = readFileSync(stateFile, "utf8");
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? { data: parsed, raw } : null;
+    if (!existsSync(stateFile)) return { snapshot: null, recovery: null };
+    raw = readFileSync(stateFile, "utf8");
   } catch {
-    return null;
+    return { snapshot: null, recovery: null };
   }
+
+  let parsed;
+  let reason = null;
+  try {
+    parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      reason = "not_object";
+    }
+  } catch {
+    reason = "invalid_json";
+  }
+
+  if (!reason) {
+    return { snapshot: { data: parsed, raw }, recovery: null };
+  }
+
+  const at = Date.now();
+  const candidate = `${stateFile}.corrupt.${at}`;
+  let backupPath = null;
+  try {
+    copyFileSync(stateFile, candidate);
+    try {
+      chmodSync(candidate, 0o600);
+    } catch {
+      // 权限收敛失败不影响备份
+    }
+    backupPath = candidate;
+  } catch {
+    backupPath = null;
+  }
+  return {
+    snapshot: null,
+    recovery: { recoveredFromCorrupt: true, backupPath, reason, at },
+  };
 }
 
 function pickConfigPatch(input) {
@@ -212,7 +365,13 @@ export function createFocusSummonController(ctx, options = {}) {
     : 25_000;
 
   let userConfig = {};
-  const persistedSnapshot = readPersistedSnapshot(stateFile);
+  const persistedRead = readPersistedSnapshot(stateFile);
+  const persistedSnapshot = persistedRead.snapshot;
+  /** @type {{ recoveredFromCorrupt: boolean, backupPath: string | null, reason: string, at: number } | null} */
+  const recoveryInfo = persistedRead.recovery;
+  const bodyTimeoutMs = Number.isFinite(Number(options.bodyTimeoutMs))
+    ? Math.max(1, Number(options.bodyTimeoutMs))
+    : DEFAULT_BODY_TIMEOUT_MS;
   if (persistedSnapshot?.data?.userConfig && typeof persistedSnapshot.data.userConfig === "object") {
     userConfig = pickConfigPatch(persistedSnapshot.data.userConfig);
   }
@@ -240,6 +399,14 @@ export function createFocusSummonController(ctx, options = {}) {
   let pendingReturnInfo = null;
   let cachedBridgeStatus = null;
   let cachedBridgeAt = 0;
+  /** @type {boolean | null} 最近一次观测到的辅助功能授权状态，用于感知中途撤回 */
+  let lastAccessibilityTrusted = null;
+  let accessibilityChangeCount = 0;
+  /** @type {Promise<any> | null} 在途拉起动作，并发请求复用同一结果 */
+  let inFlightSummonPromise = null;
+  /** @type {Promise<any> | null} 在途退回动作，并发请求复用同一结果 */
+  let inFlightReturnPromise = null;
+  let dedupedWindowActionCount = 0;
   /** @type {{ allowed: boolean, blockedReason: string | null, detail: string, checkedAt: number, scene: any } | null} */
   let lastSceneDecision = null;
 
@@ -294,9 +461,19 @@ export function createFocusSummonController(ctx, options = {}) {
       }
       tmpSeq += 1;
       const tmpFile = path.join(dir, `.state.json.tmp.${process.pid}.${Date.now()}.${tmpSeq}`);
-      writeFileImpl(tmpFile, serialized, "utf8");
+      if (hasCustomWriteFile) {
+        writeFileImpl(tmpFile, serialized, "utf8");
+      } else {
+        // 真实写盘：临时文件仅属主可读写，收敛隐私权限
+        writeFileImpl(tmpFile, serialized, { encoding: "utf8", mode: 0o600 });
+      }
       if (existsSync(tmpFile)) {
         renameSync(tmpFile, stateFile);
+        try {
+          chmodSync(stateFile, 0o600);
+        } catch {
+          // 权限收敛失败不阻塞主流程
+        }
       }
       return true;
     } catch {
@@ -390,6 +567,41 @@ export function createFocusSummonController(ctx, options = {}) {
     return stateVersion;
   }
 
+  function buildHealth() {
+    let bridgeHealth = null;
+    try {
+      bridgeHealth = typeof bridge?.getHealth === "function" ? bridge.getHealth() || null : null;
+    } catch {
+      bridgeHealth = null;
+    }
+    return {
+      bridge: bridgeHealth,
+      recovery: recoveryInfo ? { ...recoveryInfo } : null,
+    };
+  }
+
+  /**
+   * 记录辅助功能授权状态；若与上一次观测值不同（如中途撤回权限），
+   * 同步修正桥状态缓存、递增版本号并立即广播。
+   */
+  function observeAccessibilityTrusted(value) {
+    if (typeof value !== "boolean") return false;
+    const prev = lastAccessibilityTrusted;
+    lastAccessibilityTrusted = value;
+    if (
+      cachedBridgeStatus &&
+      typeof cachedBridgeStatus === "object" &&
+      cachedBridgeStatus.accessibilityTrusted !== value
+    ) {
+      cachedBridgeStatus = { ...cachedBridgeStatus, accessibilityTrusted: value };
+    }
+    if (prev === null || prev === value || disposed) return false;
+    accessibilityChangeCount += 1;
+    bumpStateVersion();
+    broadcastState({ immediate: true });
+    return true;
+  }
+
   function buildStateEnvelope(bridgeStatus = cachedBridgeStatus) {
     const now = nowFn();
     return {
@@ -401,6 +613,7 @@ export function createFocusSummonController(ctx, options = {}) {
       pendingReturn: pendingReturnInfo ? { ...pendingReturnInfo } : null,
       sceneGuard: lastSceneDecision,
       hud: typeof previewHud?.getStatus === "function" ? previewHud.getStatus() : null,
+      health: buildHealth(),
     };
   }
 
@@ -646,34 +859,59 @@ export function createFocusSummonController(ctx, options = {}) {
     const status = await bridge.status();
     cachedBridgeStatus = status;
     cachedBridgeAt = nowFn();
-    return status;
+    observeAccessibilityTrusted(status?.accessibilityTrusted);
+    return cachedBridgeStatus;
   }
 
-  async function executeSummonWindow() {
-    cancelPendingReturn({ broadcast: true });
-    const cfg = sm.getConfig();
-    if (!cfg.enableNativeBridge) {
-      return { ok: false, skipped: true, reason: "bridge_disabled" };
+  function executeSummonWindow() {
+    if (inFlightSummonPromise) {
+      dedupedWindowActionCount += 1;
+      return inFlightSummonPromise;
     }
-    const res = await bridge.summon({
-      widthRatio: cfg.summonWidthRatio,
-      heightRatio: cfg.summonHeightRatio,
-      warpCursor: cfg.warpCursor,
-    });
-    cachedBridgeAt = 0;
-    await refreshBridgeStatus(true);
-    return res;
+    const run = (async () => {
+      cancelPendingReturn({ broadcast: true });
+      const cfg = sm.getConfig();
+      if (!cfg.enableNativeBridge) {
+        return { ok: false, skipped: true, reason: "bridge_disabled" };
+      }
+      const res = await bridge.summon({
+        widthRatio: cfg.summonWidthRatio,
+        heightRatio: cfg.summonHeightRatio,
+        warpCursor: cfg.warpCursor,
+      });
+      cachedBridgeAt = 0;
+      await refreshBridgeStatus(true);
+      return res;
+    })();
+    inFlightSummonPromise = run;
+    const release = () => {
+      if (inFlightSummonPromise === run) inFlightSummonPromise = null;
+    };
+    run.then(release, release);
+    return run;
   }
 
-  async function executeReturnWindow() {
-    const cfg = sm.getConfig();
-    if (!cfg.enableNativeBridge) {
-      return { ok: false, skipped: true, reason: "bridge_disabled" };
+  function executeReturnWindow() {
+    if (inFlightReturnPromise) {
+      dedupedWindowActionCount += 1;
+      return inFlightReturnPromise;
     }
-    const res = await bridge.returnWindow();
-    cachedBridgeAt = 0;
-    await refreshBridgeStatus(true);
-    return res;
+    const run = (async () => {
+      const cfg = sm.getConfig();
+      if (!cfg.enableNativeBridge) {
+        return { ok: false, skipped: true, reason: "bridge_disabled" };
+      }
+      const res = await bridge.returnWindow();
+      cachedBridgeAt = 0;
+      await refreshBridgeStatus(true);
+      return res;
+    })();
+    inFlightReturnPromise = run;
+    const release = () => {
+      if (inFlightReturnPromise === run) inFlightReturnPromise = null;
+    };
+    run.then(release, release);
+    return run;
   }
 
   async function runEffects(effects) {
@@ -773,6 +1011,7 @@ export function createFocusSummonController(ctx, options = {}) {
         if (probe && probe.ok && typeof probe.idleMs === "number") {
           idleMs = probe.idleMs;
         }
+        observeAccessibilityTrusted(probe?.accessibilityTrusted);
         if (probe && probe.scene && typeof probe.scene === "object") {
           scene = probe.scene;
         }
@@ -781,6 +1020,7 @@ export function createFocusSummonController(ctx, options = {}) {
         // 缓刑本轮到期：只取场景快照做防社死判定，停手缓冲语义保持不变
         try {
           const probe = await bridge.probeTick();
+          observeAccessibilityTrusted(probe?.accessibilityTrusted);
           if (probe && probe.scene && typeof probe.scene === "object") {
             scene = probe.scene;
           }
@@ -791,7 +1031,9 @@ export function createFocusSummonController(ctx, options = {}) {
       } else if (needsReconcileProbe && typeof bridge.probeTick === "function") {
         // 低频对账：只取物理窗口快照，感知用户是否手动拖回副屏或隐藏
         try {
-          windowState = pickWindowState(await bridge.probeTick());
+          const probe = await bridge.probeTick();
+          observeAccessibilityTrusted(probe?.accessibilityTrusted);
+          windowState = pickWindowState(probe);
         } catch {
           windowState = null;
         }
@@ -933,6 +1175,7 @@ export function createFocusSummonController(ctx, options = {}) {
   }
 
   async function handleStateRequest(req, res) {
+    if (rejectDisallowedMethod(req, res, "GET")) return;
     const params = parseQueryParams(req.url);
     const force = params.get("force") === "1" || params.get("force") === "true";
     const bridgeStatus = await refreshBridgeStatus(force);
@@ -940,6 +1183,7 @@ export function createFocusSummonController(ctx, options = {}) {
   }
 
   async function handleEventsRequest(req, res) {
+    if (rejectDisallowedMethod(req, res, "GET")) return;
     if (disposed) {
       sendJson(res, 503, { ok: false, version: stateVersion, error: "service_disposed" });
       return;
@@ -1015,21 +1259,29 @@ export function createFocusSummonController(ctx, options = {}) {
   }
 
   async function handlePinRequest(req, res) {
+    if (rejectDisallowedMethod(req, res, "POST")) return;
+    if (rejectForbiddenOrigin(req, res)) return;
     let body;
     try {
-      body = await readJsonBody(req);
+      body = await readJsonBody(req, { timeoutMs: bodyTimeoutMs });
     } catch (err) {
-      sendJson(res, 400, {
-        ok: false,
-        error: err?.message === "payload_too_large" ? "payload_too_large" : "invalid_json",
-      });
+      sendBodyError(res, err);
       return;
     }
 
-    const sessionId = String(body.sessionId || "").trim();
+    const rawSessionId = body.sessionId;
     const action = String(body.action || "pin").trim();
-    if (!sessionId) {
+    if (
+      rawSessionId === undefined ||
+      rawSessionId === null ||
+      (typeof rawSessionId === "string" && rawSessionId.trim() === "" && !CONTROL_CHAR_PATTERN.test(rawSessionId))
+    ) {
       sendJson(res, 400, { ok: false, error: "missing_session_id" });
+      return;
+    }
+    const sessionId = sanitizeSessionId(rawSessionId);
+    if (!sessionId) {
+      sendJson(res, 400, { ok: false, error: "invalid_session_id" });
       return;
     }
 
@@ -1079,15 +1331,23 @@ export function createFocusSummonController(ctx, options = {}) {
   }
 
   async function handleActionRequest(req, res) {
+    if (rejectDisallowedMethod(req, res, "POST")) return;
+    if (rejectForbiddenOrigin(req, res)) return;
     let body;
     try {
-      body = await readJsonBody(req);
+      body = await readJsonBody(req, { timeoutMs: bodyTimeoutMs });
     } catch (err) {
-      sendJson(res, 400, {
-        ok: false,
-        error: err?.message === "payload_too_large" ? "payload_too_large" : "invalid_json",
-      });
+      sendBodyError(res, err);
       return;
+    }
+
+    let bodySessionId = "";
+    if (body.sessionId !== undefined && body.sessionId !== null && body.sessionId !== "") {
+      bodySessionId = sanitizeSessionId(body.sessionId);
+      if (!bodySessionId) {
+        sendJson(res, 400, { ok: false, version: stateVersion, error: "invalid_session_id" });
+        return;
+      }
     }
 
     const rawAction = String(body.action || "").trim();
@@ -1098,10 +1358,39 @@ export function createFocusSummonController(ctx, options = {}) {
       "summon-now": "summon",
       "cancel-return": "cancelReturn",
       "snooze-tomorrow": "snoozeTomorrow",
+      "reset-bridge": "resetBridge",
     };
     const action = actionAlias[rawAction] || rawAction;
     const snap = sm.getSnapshot(nowFn());
-    const targetSid = String(body.sessionId || snap.activeSummonedSessionId || "").trim();
+    const targetSid = String(bodySessionId || snap.activeSummonedSessionId || "").trim();
+
+    if (action === "resetBridge") {
+      let health = null;
+      try {
+        health = typeof bridge?.resetCircuit === "function" ? bridge.resetCircuit() : null;
+      } catch {
+        health = null;
+      }
+      cachedBridgeAt = 0;
+      let bridgeStatus = cachedBridgeStatus;
+      try {
+        bridgeStatus = await refreshBridgeStatus(true);
+      } catch {
+        // 重置后探测失败不影响响应
+      }
+      bumpStateVersion();
+      broadcastState({ immediate: true });
+      sendJson(res, 200, {
+        ok: true,
+        version: stateVersion,
+        action,
+        reset: health !== null,
+        bridge: bridgeStatus,
+        health: buildHealth(),
+        state: sm.getSnapshot(nowFn()),
+      });
+      return;
+    }
 
     if (action === "cancelReturn") {
       const cancelled = cancelPendingReturn({ broadcast: false });
@@ -1230,14 +1519,13 @@ export function createFocusSummonController(ctx, options = {}) {
   }
 
   async function handleConfigRequest(req, res) {
+    if (rejectDisallowedMethod(req, res, "POST")) return;
+    if (rejectForbiddenOrigin(req, res)) return;
     let body;
     try {
-      body = await readJsonBody(req);
+      body = await readJsonBody(req, { timeoutMs: bodyTimeoutMs });
     } catch (err) {
-      sendJson(res, 400, {
-        ok: false,
-        error: err?.message === "payload_too_large" ? "payload_too_large" : "invalid_json",
-      });
+      sendBodyError(res, err);
       return;
     }
 
@@ -1642,6 +1930,17 @@ export function createFocusSummonController(ctx, options = {}) {
       lastDisplayMode,
       displayModeChangeCount,
       reconcileCount,
+    }),
+    getHealth: buildHealth,
+    getRecoveryInfo: () => (recoveryInfo ? { ...recoveryInfo } : null),
+    getConcurrencyStats: () => ({
+      summonInFlight: inFlightSummonPromise !== null,
+      returnInFlight: inFlightReturnPromise !== null,
+      dedupedWindowActionCount,
+    }),
+    getAccessibilityStats: () => ({
+      lastAccessibilityTrusted,
+      accessibilityChangeCount,
     }),
   };
 }
