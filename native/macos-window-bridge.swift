@@ -43,6 +43,7 @@ struct CLIOptions {
     var warpCursor: Bool = false
     var targetPid: Int32? = nil
     var promptAX: Bool = false
+    var forceResize: Bool = false
 }
 
 // MARK: - 主程序入口（兼容 Swift 6 严格并发检查）
@@ -70,7 +71,7 @@ enum FocusSummonBridgeCLI {
             return 0
 
         case "probe-tick":
-            // 合并探针：一次子进程同时返回键鼠空闲与防社死场景快照
+            // 合并探针：一次子进程同时返回键鼠空闲、防社死场景与物理窗口态快照
             let idle = queryIdleMetrics()
             let dshPid = lightweightDSHPid(preferredPid: opts.targetPid)
             emitJSON([
@@ -79,7 +80,8 @@ enum FocusSummonBridgeCLI {
                 "keyboardIdleMs": idle.keyboardIdleMs,
                 "mouseIdleMs": idle.mouseIdleMs,
                 "anyIdleMs": idle.anyIdleMs,
-                "scene": querySceneSnapshot(dshPid: dshPid)
+                "scene": querySceneSnapshot(dshPid: dshPid),
+                "window": queryWindowSnapshot(dshPid: dshPid)
             ])
             return 0
 
@@ -239,6 +241,12 @@ enum FocusSummonBridgeCLI {
         let screens = NSScreen.screens
         let isDual = screens.count > 1
 
+        // 热拔插自愈：单屏下残留的副屏坐标已失效，立即清理防止越界
+        if !isDual && state.savedSidecarFrame != nil {
+            state.savedSidecarFrame = nil
+            state.savedDisplayId = nil
+        }
+
         if isDual, let primary = primaryDisplayScreen() {
             let primaryHeight = coordinateOriginHeight()
             let primaryId = screenDisplayID(primary)
@@ -248,6 +256,30 @@ enum FocusSummonBridgeCLI {
             let currentScreen = currentRect.flatMap { screenContaining(rect: $0, primaryHeight: primaryHeight) }
             let currentDisplayId = currentScreen.map { screenDisplayID($0) }
             let alreadyOnPrimary = (currentDisplayId == primaryId)
+
+            // 用户已在主屏前台使用 DSH：保留其摆好的位置与大小，只确保不最小化并置顶
+            if alreadyOnPrimary && dshApp.isActive && !opts.forceResize, let cur = currentRect {
+                raiseAndActivate(window: win, app: dshApp)
+                state.summonedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                saveState(state, path: opts.stateFile)
+
+                var keptPayload: [String: Any] = [
+                    "ok": true,
+                    "mode": "dual",
+                    "accessibilityTrusted": true,
+                    "alreadyOnPrimary": true,
+                    "preservedLayout": true,
+                    "targetFrame": rectToDict(cur)
+                ]
+                if let savedFrame = state.savedSidecarFrame {
+                    keptPayload["savedSidecarFrame"] = rectToDict(savedFrame.cgRect)
+                }
+                if let prev = state.previousApp {
+                    keptPayload["previousApp"] = previousAppToDict(prev)
+                }
+                emitJSON(keptPayload)
+                return 0
+            }
 
             if let cur = currentRect, !alreadyOnPrimary {
                 // 仅当 DSH 当前不在主屏时保存副屏原位置，防止重复覆盖
@@ -279,6 +311,7 @@ enum FocusSummonBridgeCLI {
                 "mode": "dual",
                 "accessibilityTrusted": true,
                 "alreadyOnPrimary": alreadyOnPrimary,
+                "preservedLayout": false,
                 "targetFrame": rectToDict(targetRect)
             ]
             if let savedFrame = state.savedSidecarFrame {
@@ -325,13 +358,23 @@ enum FocusSummonBridgeCLI {
         var restoredFrame: CGRect? = nil
         var actionMode = isDual ? "dual" : "single"
 
+        // 热拔插自愈：单屏下残留的副屏坐标已失效，立即清理防止越界
+        if !isDual && state.savedSidecarFrame != nil {
+            state.savedSidecarFrame = nil
+            state.savedDisplayId = nil
+        }
+
         if isDual {
             if trusted, let app = dshApp, let win = primaryAXWindow(of: app.processIdentifier) {
                 unminimizeIfNeeded(win)
                 let primaryHeight = coordinateOriginHeight()
                 if let sidecarScreen = selectTargetSidecarScreen(savedDisplayId: state.savedDisplayId) {
                     let bounds = visibleQuartzRect(of: sidecarScreen, primaryHeight: primaryHeight)
-                    let desired = state.savedSidecarFrame?.cgRect ?? bounds
+                    // 原副屏已被拔掉（编号不再存在）时，旧坐标不可信，改用当前副屏可见区域
+                    let savedDisplayStillPresent = state.savedDisplayId.map { savedId in
+                        NSScreen.screens.contains { screenDisplayID($0) == savedId }
+                    } ?? true
+                    let desired = savedDisplayStillPresent ? (state.savedSidecarFrame?.cgRect ?? bounds) : bounds
                     let clamped = clampRect(desired, into: bounds)
                     writeAXRect(win, rect: clamped)
                     restoredFrame = clamped
@@ -439,6 +482,9 @@ enum FocusSummonBridgeCLI {
                 }
             case "--prompt-ax":
                 opts.promptAX = true
+                index += 1
+            case "--force-resize":
+                opts.forceResize = true
                 index += 1
             default:
                 index += 1
@@ -823,35 +869,126 @@ enum FocusSummonBridgeCLI {
         ]
     }
 
-    static func primaryAXWindow(of pid: Int32) -> AXUIElement? {
-        let appElem = AXUIElementCreateApplication(pid)
-
-        var focusedRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
-           let win = focusedRef,
-           CFGetTypeID(win) == AXUIElementGetTypeID() {
-            let elem = win as! AXUIElement
-            if isUsableWindow(elem) { return elem }
-        }
-
-        var mainRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appElem, kAXMainWindowAttribute as CFString, &mainRef) == .success,
-           let win = mainRef,
-           CFGetTypeID(win) == AXUIElementGetTypeID() {
-            let elem = win as! AXUIElement
-            if isUsableWindow(elem) { return elem }
-        }
-
-        var windowsRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-              let windows = windowsRef as? [AXUIElement] else {
+    /// 读取应用级窗口属性（聚焦窗口 / 主窗口）
+    static func copyWindowAttribute(_ appElem: AXUIElement, _ attr: String) -> AXUIElement? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElem, attr as CFString, &ref) == .success,
+              let value = ref,
+              CFGetTypeID(value) == AXUIElementGetTypeID() else {
             return nil
         }
+        return (value as! AXUIElement)
+    }
 
-        for elem in windows where isUsableWindow(elem) {
-            return elem
+    static func windowArea(_ win: AXUIElement) -> CGFloat {
+        guard let rect = readAXRect(win) else { return 0 }
+        return rect.width * rect.height
+    }
+
+    /// 多窗精准锚定：优先聚焦 / 主窗口中的标准大窗，否则取面积最大的标准主窗口，防止误挪小浮窗
+    static func primaryAXWindow(of pid: Int32) -> AXUIElement? {
+        let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, 0.8)
+
+        let focused = copyWindowAttribute(appElem, kAXFocusedWindowAttribute)
+        let mainWin = copyWindowAttribute(appElem, kAXMainWindowAttribute)
+
+        if let f = focused, isStandardMainWindow(f) { return f }
+        if let m = mainWin, isStandardMainWindow(m) { return m }
+
+        var windows: [AXUIElement] = []
+        var windowsRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &windowsRef) == .success,
+           let list = windowsRef as? [AXUIElement] {
+            windows = list
         }
+
+        var best: AXUIElement? = nil
+        var bestArea: CGFloat = 0
+        for elem in windows where isStandardMainWindow(elem) {
+            let area = windowArea(elem)
+            if best == nil || area > bestArea {
+                best = elem
+                bestArea = area
+            }
+        }
+        if let chosen = best { return chosen }
+
+        // 兜底：没有任何标准大窗时沿用宽松判定，保证仍能拿到可调度窗口
+        if let f = focused, isUsableWindow(f) { return f }
+        if let m = mainWin, isUsableWindow(m) { return m }
+        if let usable = windows.first(where: { isUsableWindow($0) }) { return usable }
         return windows.first
+    }
+
+    /// 标准主窗口：角色为窗口、子角色缺省或为标准窗口，且宽 >= 320、高 >= 240
+    static func isStandardMainWindow(_ win: AXUIElement) -> Bool {
+        var roleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, kAXRoleAttribute as CFString, &roleRef) == .success,
+           let role = roleRef as? String,
+           role != (kAXWindowRole as String) {
+            return false
+        }
+        var subroleRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+           let subrole = subroleRef as? String,
+           !subrole.isEmpty,
+           subrole != (kAXStandardWindowSubrole as String) {
+            return false
+        }
+        guard let rect = readAXRect(win) else { return false }
+        return rect.width >= 320 && rect.height >= 240
+    }
+
+    static func isWindowMinimized(_ win: AXUIElement) -> Bool {
+        var minRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minRef) == .success,
+           let isMin = minRef as? Bool {
+            return isMin
+        }
+        return false
+    }
+
+    /// 物理窗口态快照：供宿主做主屏亲盯识别、手动推回对账与显示器热拔插感应
+    static func queryWindowSnapshot(dshPid: Int32?) -> [String: Any] {
+        let displayCount = NSScreen.screens.count
+        var snapshot: [String: Any] = [
+            "dshRunning": false,
+            "dshPid": NSNull(),
+            "dshHasWindow": false,
+            "dshOnPrimary": false,
+            "dshIsFrontmost": false,
+            "dshHidden": false,
+            "dshMinimized": false,
+            "accessibilityTrusted": false,
+            "displayCount": displayCount,
+            "mode": displayCount > 1 ? "dual" : "single"
+        ]
+        guard let pid = dshPid,
+              let dshApp = NSRunningApplication(processIdentifier: pid),
+              !dshApp.isTerminated else {
+            return snapshot
+        }
+        snapshot["dshRunning"] = true
+        snapshot["dshPid"] = Int(pid)
+        snapshot["dshHidden"] = dshApp.isHidden
+        snapshot["dshIsFrontmost"] = NSWorkspace.shared.frontmostApplication?.processIdentifier == dshApp.processIdentifier
+
+        let trusted = AXIsProcessTrusted()
+        snapshot["accessibilityTrusted"] = trusted
+        guard trusted, let win = primaryAXWindow(of: pid), let rect = readAXRect(win) else {
+            return snapshot
+        }
+        snapshot["dshHasWindow"] = true
+        snapshot["dshMinimized"] = isWindowMinimized(win)
+
+        if displayCount <= 1 {
+            snapshot["dshOnPrimary"] = true
+        } else if let primary = primaryDisplayScreen(),
+                  let matched = screenContaining(rect: rect, primaryHeight: coordinateOriginHeight()) {
+            snapshot["dshOnPrimary"] = screenDisplayID(matched) == screenDisplayID(primary)
+        }
+        return snapshot
     }
 
     static func isUsableWindow(_ win: AXUIElement) -> Bool {

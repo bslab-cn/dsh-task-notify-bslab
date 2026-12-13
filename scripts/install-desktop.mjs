@@ -105,6 +105,9 @@ function buildMarkedPatchBlock() {
     "    quietHoursEnabled: false",
     '    quietHoursStart: "22:30"',
     '    quietHoursEnd: "08:00"',
+    "    reconcileManualReturn: true",
+    '    manualReturnBehavior: "dismiss"',
+    "    summonGraceMs: 2500",
   ].join("\n");
   return `${BEGIN_MARKER}\n${body}\n${END_MARKER}`;
 }

@@ -31,3 +31,7 @@
         quietHoursEnabled: false
         quietHoursStart: "22:30"
         quietHoursEnd: "08:00"
+        # 物理窗口态双向对账（手动拖回副屏 / 隐藏后自动消除幽灵糊脸状态）
+        reconcileManualReturn: true
+        manualReturnBehavior: "dismiss"
+        summonGraceMs: 2500

@@ -229,8 +229,12 @@ export function createFocusSummonController(ctx, options = {}) {
 
   let disposed = false;
   let schedulerTimer = null;
-  let schedulerMode = "off"; // "off" | "waiting" | "snoozed"
+  let schedulerMode = "off"; // "off" | "waiting" | "snoozed" | "reconcile"
   let tickRunning = false;
+  /** @type {"dual" | "single" | null} 最近一次探针观测到的显示器模式，用于感知热拔插 */
+  let lastDisplayMode = null;
+  let displayModeChangeCount = 0;
+  let reconcileCount = 0;
   let pendingReturnTimer = null;
   let cachedBridgeStatus = null;
   let cachedBridgeAt = 0;
@@ -709,8 +713,13 @@ export function createFocusSummonController(ctx, options = {}) {
       const work = sm.hasPendingWork(tickNow);
       let idleMs = cfg.idleGuardMs;
       let scene = null;
+      let windowState = null;
       const snoozeExpiring = work.hasSnoozed && work.nextSnoozeInMs === 0;
       const needsSceneGuard = work.hasWaitingIdle || snoozeExpiring;
+      const needsReconcileProbe =
+        cfg.enableNativeBridge && sm.getReconcileCandidate() !== null;
+      const pickWindowState = (probe) =>
+        probe && probe.window && typeof probe.window === "object" ? probe.window : null;
 
       if (work.hasWaitingIdle && cfg.enableNativeBridge) {
         let probe = null;
@@ -737,6 +746,7 @@ export function createFocusSummonController(ctx, options = {}) {
         if (probe && probe.scene && typeof probe.scene === "object") {
           scene = probe.scene;
         }
+        windowState = pickWindowState(probe);
       } else if (snoozeExpiring && cfg.enableNativeBridge && typeof bridge.probeTick === "function") {
         // 缓刑本轮到期：只取场景快照做防社死判定，停手缓冲语义保持不变
         try {
@@ -744,8 +754,48 @@ export function createFocusSummonController(ctx, options = {}) {
           if (probe && probe.scene && typeof probe.scene === "object") {
             scene = probe.scene;
           }
+          windowState = pickWindowState(probe);
         } catch {
           scene = null;
+        }
+      } else if (needsReconcileProbe && typeof bridge.probeTick === "function") {
+        // 低频对账：只取物理窗口快照，感知用户是否手动拖回副屏或隐藏
+        try {
+          windowState = pickWindowState(await bridge.probeTick());
+        } catch {
+          windowState = null;
+        }
+      }
+
+      // 显示器热拔插感应：单双屏模式切换时立即刷新桥状态并广播
+      let displayModeChanged = false;
+      if (windowState && (windowState.mode === "dual" || windowState.mode === "single")) {
+        const cachedMode =
+          cachedBridgeStatus && (cachedBridgeStatus.mode === "dual" || cachedBridgeStatus.mode === "single")
+            ? cachedBridgeStatus.mode
+            : null;
+        const prevMode = lastDisplayMode ?? cachedMode;
+        lastDisplayMode = windowState.mode;
+        if (prevMode !== null && prevMode !== windowState.mode) {
+          displayModeChanged = true;
+          displayModeChangeCount += 1;
+          try {
+            await refreshBridgeStatus(true);
+          } catch {
+            // 桥状态刷新失败时下方用探针快照兜底
+          }
+          if (
+            !cachedBridgeStatus ||
+            typeof cachedBridgeStatus !== "object" ||
+            cachedBridgeStatus.mode !== windowState.mode
+          ) {
+            cachedBridgeStatus = {
+              ...(cachedBridgeStatus && typeof cachedBridgeStatus === "object" ? cachedBridgeStatus : {}),
+              mode: windowState.mode,
+              displayCount: windowState.displayCount,
+            };
+            cachedBridgeAt = nowFn();
+          }
         }
       }
 
@@ -768,16 +818,33 @@ export function createFocusSummonController(ctx, options = {}) {
         lastSceneDecision = null;
       }
 
-      const effects = sm.evaluateTick({ idleMs, sceneDecision, now: evalNow });
+      const effects = sm.evaluateTick({ idleMs, sceneDecision, windowState, now: evalNow });
+
+      // 物理窗口态双向对账：用户手动拖回副屏或隐藏后立即消除幽灵横幅
+      let reconcileResult = { reconciled: false };
+      if (windowState && sm.getReconcileCandidate() !== null) {
+        reconcileResult = sm.reconcileWindowState(windowState, evalNow);
+        if (reconcileResult.reconciled) {
+          reconcileCount += 1;
+          for (const e of reconcileResult.effects || []) {
+            effects.push(e);
+          }
+        }
+      }
+
       const afterSnap = sm.getSnapshot(evalNow);
       syncPreviewHud(afterSnap, idleMs, sceneDecision, cfg);
       const mutated =
-        effects.length > 0 || sceneChanged || didTickMutateSnapshot(beforeSnap, afterSnap);
+        effects.length > 0 ||
+        sceneChanged ||
+        displayModeChanged ||
+        reconcileResult.reconciled ||
+        didTickMutateSnapshot(beforeSnap, afterSnap);
 
       if (mutated) {
         bumpStateVersion();
       }
-      if (effects.length > 0) {
+      if (effects.length > 0 || reconcileResult.reconciled) {
         schedulePersist({ urgent: true });
         broadcastState({ immediate: true });
         await runEffects(effects);
@@ -810,6 +877,10 @@ export function createFocusSummonController(ctx, options = {}) {
       } else if (work.hasSnoozed) {
         desiredMode = "snoozed";
         intervalMs = 1000;
+      } else if (cfg.enableNativeBridge && sm.getReconcileCandidate() !== null) {
+        // 低频对账：仅在自动挪窗 / 手动拉起后感知用户是否手动推回，归位后立即停表
+        desiredMode = "reconcile";
+        intervalMs = 1500;
       }
     }
 
@@ -1473,6 +1544,12 @@ export function createFocusSummonController(ctx, options = {}) {
     flushPersistSync,
     getPersistenceStats,
     getSceneGuardState: () => lastSceneDecision,
+    getSchedulerMode: () => schedulerMode,
+    getWindowReconcileStats: () => ({
+      lastDisplayMode,
+      displayModeChangeCount,
+      reconcileCount,
+    }),
   };
 }
 

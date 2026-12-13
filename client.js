@@ -139,6 +139,11 @@ window.__ModuleLoader__.load({
       return typeof value === "string" && /^([01]\d|2[0-3]):([0-5]\d)$/.test(value);
     }
 
+    function formatSummonOriginText(origin) {
+      if (origin === "already_on_primary") return "当前已在主屏 · 提交后保持不飞走";
+      return "";
+    }
+
     // =========================================================================
     // 原生样式注入
     // =========================================================================
@@ -940,6 +945,13 @@ window.__ModuleLoader__.load({
                       formatTriggerLabel(active.triggerReason),
                     ),
                     h("span", { className: "dsh-fs-title" }, active.title || active.sessionId),
+                    formatSummonOriginText(active.summonOrigin)
+                      ? h(
+                          "span",
+                          { className: "dsh-fs-queue-pill", "data-origin": active.summonOrigin },
+                          formatSummonOriginText(active.summonOrigin),
+                        )
+                      : null,
                     extraQueueCount > 0
                       ? h(
                           "span",
@@ -1240,6 +1252,40 @@ window.__ModuleLoader__.load({
                 ),
               ),
             ),
+            renderToggleRow(
+              "手动拖回副屏自动对账",
+              "reconcileManualReturn",
+              cfg.reconcileManualReturn !== false,
+            ),
+            cfg.reconcileManualReturn !== false
+              ? h(
+                  "div",
+                  { className: "dsh-fs-row" },
+                  h("span", null, "手动推回后动作"),
+                  h(
+                    "div",
+                    { className: "dsh-fs-seg" },
+                    [
+                      { value: "dismiss", label: "结束本轮" },
+                      { value: "snooze", label: "自动缓刑" },
+                    ].map((opt) =>
+                      h(
+                        "button",
+                        {
+                          key: opt.value,
+                          type: "button",
+                          className: "dsh-fs-seg-btn",
+                          "data-active": String(
+                            (cfg.manualReturnBehavior === "snooze" ? "snooze" : "dismiss") === opt.value,
+                          ),
+                          onClick: () => void store.postConfig({ manualReturnBehavior: opt.value }),
+                        },
+                        opt.label,
+                      ),
+                    ),
+                  ),
+                )
+              : null,
             h(
               "div",
               { className: "dsh-fs-row" },
@@ -1424,6 +1470,7 @@ window.__ModuleLoader__.load({
     exports.computeReconnectDelayMs = computeReconnectDelayMs;
     exports.formatSceneBlockedLabel = formatSceneBlockedLabel;
     exports.formatSceneGuardText = formatSceneGuardText;
+    exports.formatSummonOriginText = formatSummonOriginText;
 
     return module.exports;
   },
