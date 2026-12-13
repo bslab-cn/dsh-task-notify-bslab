@@ -31,6 +31,8 @@ struct PreviousAppRecord: Codable {
 struct BridgeState: Codable {
     var savedSidecarFrame: BridgeRect?
     var savedDisplayId: UInt32?
+    var savedPrimaryFrame: BridgeRect?
+    var originOnPrimary: Bool?
     var previousApp: PreviousAppRecord?
     var summonedAtMs: Int64?
 }
@@ -155,11 +157,40 @@ enum FocusSummonBridgeCLI {
             if let savedFrame = state.savedSidecarFrame {
                 payload["savedSidecarFrame"] = rectToDict(savedFrame.cgRect)
             }
+            if let primaryFrame = state.savedPrimaryFrame {
+                payload["savedPrimaryFrame"] = rectToDict(primaryFrame.cgRect)
+            }
+            if let originPrimary = state.originOnPrimary {
+                payload["originOnPrimary"] = originPrimary
+            }
             if let prev = state.previousApp {
                 payload["previousApp"] = previousAppToDict(prev)
             }
             payload["scene"] = querySceneSnapshot(dshPid: dshApp?.processIdentifier)
             emitJSON(payload)
+            return 0
+
+        case "keep-on-primary":
+            var state = loadState(path: opts.stateFile)
+            state.originOnPrimary = true
+            state.savedSidecarFrame = nil
+            state.savedDisplayId = nil
+            if let dshApp = findDSHApp(preferredPid: opts.targetPid),
+               AXIsProcessTrusted(),
+               let win = primaryAXWindow(of: dshApp.processIdentifier),
+               let cur = readAXRect(win),
+               let primary = primaryDisplayScreen() {
+                let primaryHeight = coordinateOriginHeight()
+                if let matched = screenContaining(rect: cur, primaryHeight: primaryHeight),
+                   screenDisplayID(matched) == screenDisplayID(primary) {
+                    state.savedPrimaryFrame = BridgeRect(cgRect: cur)
+                }
+            }
+            saveState(state, path: opts.stateFile)
+            emitJSON([
+                "ok": true,
+                "keptOnPrimary": true
+            ])
             return 0
 
         case "summon":
@@ -259,34 +290,63 @@ enum FocusSummonBridgeCLI {
             let currentDisplayId = currentScreen.map { screenDisplayID($0) }
             let alreadyOnPrimary = (currentDisplayId == primaryId)
 
-            // 用户已在主屏前台使用 DSH：保留其摆好的位置与大小，只确保不最小化并置顶
-            if alreadyOnPrimary && dshApp.isActive && !opts.forceResize, let cur = currentRect {
-                raiseAndActivate(window: win, app: dshApp)
-                state.summonedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
-                saveState(state, path: opts.stateFile)
-
-                var keptPayload: [String: Any] = [
-                    "ok": true,
-                    "mode": "dual",
-                    "accessibilityTrusted": true,
-                    "alreadyOnPrimary": true,
-                    "preservedLayout": true,
-                    "targetFrame": rectToDict(cur)
-                ]
-                if let savedFrame = state.savedSidecarFrame {
-                    keptPayload["savedSidecarFrame"] = rectToDict(savedFrame.cgRect)
+            if alreadyOnPrimary, let cur = currentRect {
+                // 仅当未记录副屏来源时，标记来源为主屏并记录用户原主屏分屏矩形
+                if state.savedSidecarFrame == nil && state.originOnPrimary != false {
+                    state.originOnPrimary = true
+                    state.savedPrimaryFrame = BridgeRect(cgRect: cur)
+                } else if state.originOnPrimary == true {
+                    state.savedPrimaryFrame = BridgeRect(cgRect: cur)
                 }
-                if let prev = state.previousApp {
-                    keptPayload["previousApp"] = previousAppToDict(prev)
-                }
-                emitJSON(keptPayload)
-                return 0
-            }
 
-            if let cur = currentRect, !alreadyOnPrimary {
-                // 仅当 DSH 当前不在主屏时保存副屏原位置，防止重复覆盖
+                // 用户已在主屏（含分屏左 IDE 右 DSH 且当前焦点在 IDE）：非 --force-resize 时保留用户主屏分屏坐标与尺寸，仅置顶激活
+                if !opts.forceResize {
+                    let activated = raiseAndActivate(window: win, app: dshApp)
+                    if !activated && !dshApp.isActive {
+                        emitJSON([
+                            "ok": false,
+                            "error": "activate_failed",
+                            "mode": "dual",
+                            "accessibilityTrusted": AXIsProcessTrusted(),
+                            "preservedState": true,
+                            "message": "主屏置顶激活 DSH 窗口失败，保留原状态未改动"
+                        ])
+                        return 1
+                    }
+                    if opts.warpCursor {
+                        CGWarpMouseCursorPosition(CGPoint(x: cur.midX, y: cur.midY))
+                    }
+                    state.summonedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+                    saveState(state, path: opts.stateFile)
+
+                    var keptPayload: [String: Any] = [
+                        "ok": true,
+                        "mode": "dual",
+                        "accessibilityTrusted": true,
+                        "alreadyOnPrimary": true,
+                        "preservedLayout": true,
+                        "activated": activated || dshApp.isActive,
+                        "originOnPrimary": state.originOnPrimary ?? true,
+                        "targetFrame": rectToDict(cur)
+                    ]
+                    if let savedFrame = state.savedSidecarFrame {
+                        keptPayload["savedSidecarFrame"] = rectToDict(savedFrame.cgRect)
+                    }
+                    if let primaryFrame = state.savedPrimaryFrame {
+                        keptPayload["savedPrimaryFrame"] = rectToDict(primaryFrame.cgRect)
+                    }
+                    if let prev = state.previousApp {
+                        keptPayload["previousApp"] = previousAppToDict(prev)
+                    }
+                    emitJSON(keptPayload)
+                    return 0
+                }
+            } else if let cur = currentRect {
+                // DSH 当前位于副屏：记录来源为副屏并保存副屏原位置，清除陈旧的主屏来源矩形
+                state.originOnPrimary = false
                 state.savedSidecarFrame = BridgeRect(cgRect: cur)
                 state.savedDisplayId = currentDisplayId
+                state.savedPrimaryFrame = nil
             }
 
             let targetWidth = min(1860.0, max(480.0, floor(primaryVisible.width * CGFloat(clampRatio(opts.widthRatio)))))
@@ -410,6 +470,7 @@ enum FocusSummonBridgeCLI {
 
         var restoredFrame: CGRect? = nil
         var actionMode = isDual ? "dual" : "single"
+        var keptOnPrimary = false
 
         // 热拔插自愈：单屏下残留的副屏坐标已失效，立即清理防止越界
         if !isDual && state.savedSidecarFrame != nil {
@@ -418,64 +479,81 @@ enum FocusSummonBridgeCLI {
         }
 
         if isDual {
-            guard trusted else {
-                emitJSON([
-                    "ok": false,
-                    "error": "accessibility_not_trusted",
-                    "mode": "dual",
-                    "accessibilityTrusted": false,
-                    "preservedState": true,
-                    "message": "未授予 macOS 辅助功能权限，已保留副屏与前序焦点恢复记录"
-                ])
-                return 1
+            // 若来源本身就在主屏或无有效副屏坐标：严禁挪往副屏，仅还原主屏原矩形（若有）并直接还回前序焦点
+            if state.originOnPrimary == true || state.savedSidecarFrame == nil {
+                keptOnPrimary = true
+                if trusted,
+                   let pf = state.savedPrimaryFrame,
+                   let app = dshApp,
+                   let win = primaryAXWindow(of: app.processIdentifier),
+                   let primary = primaryDisplayScreen() {
+                    unminimizeIfNeeded(win)
+                    let primaryHeight = coordinateOriginHeight()
+                    let primaryBounds = visibleQuartzRect(of: primary, primaryHeight: primaryHeight)
+                    let clamped = clampRect(pf.cgRect, into: primaryBounds)
+                    _ = writeAXRect(win, rect: clamped)
+                    restoredFrame = readAXRect(win) ?? clamped
+                }
+            } else {
+                guard trusted else {
+                    emitJSON([
+                        "ok": false,
+                        "error": "accessibility_not_trusted",
+                        "mode": "dual",
+                        "accessibilityTrusted": false,
+                        "preservedState": true,
+                        "message": "未授予 macOS 辅助功能权限，已保留副屏与前序焦点恢复记录"
+                    ])
+                    return 1
+                }
+                guard let app = dshApp, let win = primaryAXWindow(of: app.processIdentifier) else {
+                    emitJSON([
+                        "ok": false,
+                        "error": dshApp == nil ? "dsh_not_running" : "dsh_window_not_found",
+                        "mode": "dual",
+                        "accessibilityTrusted": true,
+                        "preservedState": true,
+                        "message": "未找到可退回的 DSH 主窗口，已保留恢复记录"
+                    ])
+                    return 1
+                }
+                unminimizeIfNeeded(win)
+                let primaryHeight = coordinateOriginHeight()
+                guard let sidecarScreen = selectTargetSidecarScreen(savedDisplayId: state.savedDisplayId) else {
+                    emitJSON([
+                        "ok": false,
+                        "error": "sidecar_screen_not_found",
+                        "mode": "dual",
+                        "accessibilityTrusted": true,
+                        "preservedState": true,
+                        "message": "未找到副屏显示器，已保留恢复记录"
+                    ])
+                    return 1
+                }
+                let bounds = visibleQuartzRect(of: sidecarScreen, primaryHeight: primaryHeight)
+                let savedDisplayStillPresent = state.savedDisplayId.map { savedId in
+                    NSScreen.screens.contains { screenDisplayID($0) == savedId }
+                } ?? true
+                let desired = savedDisplayStillPresent ? (state.savedSidecarFrame?.cgRect ?? bounds) : bounds
+                let clamped = clampRect(desired, into: bounds)
+                let movedOk = writeAXRect(win, rect: clamped)
+                let verifiedFrame = readAXRect(win)
+                let onSidecarAfter = verifiedFrame.flatMap { screenContaining(rect: $0, primaryHeight: primaryHeight) }
+                    .map { screenDisplayID($0) == screenDisplayID(sidecarScreen) } ?? false
+                // AX 写入失败，或回读位置明确未落回副屏时，一律判定失败并保留副屏坐标与前序焦点记录
+                if !movedOk || (verifiedFrame != nil && !onSidecarAfter) {
+                    emitJSON([
+                        "ok": false,
+                        "error": "ax_write_failed",
+                        "mode": "dual",
+                        "accessibilityTrusted": AXIsProcessTrusted(),
+                        "preservedState": true,
+                        "message": "退回副屏窗口写入失败或回读未落入副屏，已保留副屏坐标与前序焦点记录"
+                    ])
+                    return 1
+                }
+                restoredFrame = verifiedFrame ?? clamped
             }
-            guard let app = dshApp, let win = primaryAXWindow(of: app.processIdentifier) else {
-                emitJSON([
-                    "ok": false,
-                    "error": dshApp == nil ? "dsh_not_running" : "dsh_window_not_found",
-                    "mode": "dual",
-                    "accessibilityTrusted": true,
-                    "preservedState": true,
-                    "message": "未找到可退回的 DSH 主窗口，已保留恢复记录"
-                ])
-                return 1
-            }
-            unminimizeIfNeeded(win)
-            let primaryHeight = coordinateOriginHeight()
-            guard let sidecarScreen = selectTargetSidecarScreen(savedDisplayId: state.savedDisplayId) else {
-                emitJSON([
-                    "ok": false,
-                    "error": "sidecar_screen_not_found",
-                    "mode": "dual",
-                    "accessibilityTrusted": true,
-                    "preservedState": true,
-                    "message": "未找到副屏显示器，已保留恢复记录"
-                ])
-                return 1
-            }
-            let bounds = visibleQuartzRect(of: sidecarScreen, primaryHeight: primaryHeight)
-            let savedDisplayStillPresent = state.savedDisplayId.map { savedId in
-                NSScreen.screens.contains { screenDisplayID($0) == savedId }
-            } ?? true
-            let desired = savedDisplayStillPresent ? (state.savedSidecarFrame?.cgRect ?? bounds) : bounds
-            let clamped = clampRect(desired, into: bounds)
-            let movedOk = writeAXRect(win, rect: clamped)
-            let verifiedFrame = readAXRect(win)
-            let onSidecarAfter = verifiedFrame.flatMap { screenContaining(rect: $0, primaryHeight: primaryHeight) }
-                .map { screenDisplayID($0) == screenDisplayID(sidecarScreen) } ?? false
-            // AX 写入失败，或回读位置明确未落回副屏时，一律判定失败并保留副屏坐标与前序焦点记录
-            if !movedOk || (verifiedFrame != nil && !onSidecarAfter) {
-                emitJSON([
-                    "ok": false,
-                    "error": "ax_write_failed",
-                    "mode": "dual",
-                    "accessibilityTrusted": AXIsProcessTrusted(),
-                    "preservedState": true,
-                    "message": "退回副屏窗口写入失败或回读未落入副屏，已保留副屏坐标与前序焦点记录"
-                ])
-                return 1
-            }
-            restoredFrame = verifiedFrame ?? clamped
         } else {
             // 单屏退回：温和隐藏 DSH 窗口，把主屏还给前序工作应用
             actionMode = "single"
@@ -514,6 +592,8 @@ enum FocusSummonBridgeCLI {
         let prevAppOut = state.previousApp
         state.savedSidecarFrame = nil
         state.savedDisplayId = nil
+        state.savedPrimaryFrame = nil
+        state.originOnPrimary = nil
         state.previousApp = nil
         state.summonedAtMs = nil
         saveState(state, path: opts.stateFile)
@@ -524,6 +604,9 @@ enum FocusSummonBridgeCLI {
             "accessibilityTrusted": trusted,
             "reactivatedPreviousApp": reactivated
         ]
+        if keptOnPrimary {
+            payload["keptOnPrimary"] = true
+        }
         if let restored = restoredFrame {
             payload["restoredFrame"] = rectToDict(restored)
         }

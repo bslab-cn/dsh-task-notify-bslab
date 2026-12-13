@@ -377,7 +377,6 @@ window.__ModuleLoader__.load({
     function matchFocusShortcut(event, options = {}) {
       if (!event || typeof event !== "object") return null;
       if (event.isComposing) return null;
-      if (isEditableEventTarget(event.target)) return null;
 
       const hasActiveSession = Boolean(options?.hasActiveSession);
       const hasPendingReturn = Boolean(options?.hasPendingReturn);
@@ -386,18 +385,67 @@ window.__ModuleLoader__.load({
 
       if (key === "Escape" || code === "Escape") {
         if (event.altKey || event.shiftKey || event.metaKey || event.ctrlKey) return null;
+        // 退回倒计时期间允许在输入框内按 Esc 立即撤销退回；移除裸按 Esc 误踢窗
         if (hasPendingReturn) return "cancelReturn";
-        if (hasActiveSession) return "dismiss";
         return null;
       }
 
+      if (isEditableEventTarget(event.target)) return null;
+
       if (event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey) {
+        if (code === "KeyD") return "toggleOverview";
         if (code === "KeyR" && hasActiveSession) return "dismiss";
         if (code === "KeyS" && hasActiveSession) return "snooze";
-        if (code === "KeyD" && hasActiveSession) return "archive";
+        if (code === "KeyA" && hasActiveSession) return "archive";
       }
 
       return null;
+    }
+
+    const MODIFIER_ONLY_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock"]);
+
+    function shouldAutoCancelReturnOnKeydown(event, options = {}) {
+      if (!options?.hasPendingReturn) return false;
+      if (!event || typeof event !== "object") return false;
+      const key = typeof event.key === "string" ? event.key : "";
+      if (MODIFIER_ONLY_KEYS.has(key)) return false;
+
+      const matched = matchFocusShortcut(event, options);
+      if (matched === "dismiss" || matched === "snooze" || matched === "archive" || matched === "toggleOverview") {
+        return false;
+      }
+      if (event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey) {
+        const code = typeof event.code === "string" ? event.code : "";
+        if (code === "KeyR" || code === "KeyS" || code === "KeyA" || code === "KeyD") {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    function hasNoAutoCancelAttr(target) {
+      let cur = target;
+      while (cur && typeof cur === "object") {
+        const attrVal =
+          typeof cur.getAttribute === "function"
+            ? cur.getAttribute("data-fs-no-auto-cancel")
+            : cur.dataset?.fsNoAutoCancel;
+        if (attrVal === "true") return true;
+        cur = cur.parentElement ?? cur.parentNode ?? null;
+      }
+      return false;
+    }
+
+    function shouldAutoCancelReturnOnPointerdown(event, options = {}) {
+      if (!options?.hasPendingReturn) return false;
+      if (!event || typeof event !== "object") return false;
+      const target = event.target;
+      if (target && typeof target.closest === "function") {
+        if (target.closest("[data-fs-no-auto-cancel]")) return false;
+      } else if (hasNoAutoCancelAttr(target)) {
+        return false;
+      }
+      return true;
     }
 
     const OVERVIEW_PHASE_ORDER = {
@@ -1748,11 +1796,28 @@ window.__ModuleLoader__.load({
                     },
                     "🎯 切到该线程",
                   ),
+                  active.summonOrigin !== "already_on_primary"
+                    ? h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "dsh-fs-btn",
+                          "data-fs-action": "keepOnPrimary",
+                          onClick: () =>
+                            void store.postAction({
+                              action: "keepOnPrimary",
+                              sessionId: active.sessionId,
+                            }),
+                        },
+                        "📌 留在主屏",
+                      )
+                    : null,
                   h(
                     "button",
                     {
                       type: "button",
                       className: "dsh-fs-btn",
+                      "data-fs-no-auto-cancel": "true",
                       onClick: () =>
                         void store.postAction({
                           action: "dismiss",
@@ -1766,6 +1831,7 @@ window.__ModuleLoader__.load({
                     {
                       type: "button",
                       className: "dsh-fs-btn dsh-fs-btn-warn",
+                      "data-fs-no-auto-cancel": "true",
                       onClick: () =>
                         void store.postAction({
                           action: "snooze",
@@ -1775,26 +1841,26 @@ window.__ModuleLoader__.load({
                     },
                     `⏰ 缓刑 ${snoozeMins} 分钟`,
                   ),
-                  active.procrastinationWarning
-                    ? h(
-                        "button",
-                        {
-                          type: "button",
-                          className: "dsh-fs-btn dsh-fs-btn-tomorrow",
-                          onClick: () =>
-                            void store.postAction({
-                              action: "snoozeTomorrow",
-                              sessionId: active.sessionId,
-                            }),
-                        },
-                        "🌙 明日再办",
-                      )
-                    : null,
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "dsh-fs-btn dsh-fs-btn-tomorrow",
+                      "data-fs-no-auto-cancel": "true",
+                      onClick: () =>
+                        void store.postAction({
+                          action: "snoozeTomorrow",
+                          sessionId: active.sessionId,
+                        }),
+                    },
+                    "🌙 明日再办",
+                  ),
                   h(
                     "button",
                     {
                       type: "button",
                       className: "dsh-fs-btn dsh-fs-btn-primary",
+                      "data-fs-no-auto-cancel": "true",
                       onClick: () =>
                         void store.postAction({
                           action: "archive",
@@ -1866,6 +1932,7 @@ window.__ModuleLoader__.load({
                   {
                     type: "button",
                     className: "dsh-fs-btn dsh-fs-btn-warn",
+                    "data-fs-no-auto-cancel": "true",
                     onClick: () =>
                       void store.postAction({
                         action: "snooze",
@@ -2008,6 +2075,7 @@ window.__ModuleLoader__.load({
                                 {
                                   type: "button",
                                   className: "dsh-fs-btn dsh-fs-btn-warn",
+                                  "data-fs-no-auto-cancel": "true",
                                   onClick: () =>
                                     void store.postAction({
                                       action: "snooze",
@@ -2021,7 +2089,22 @@ window.__ModuleLoader__.load({
                                 "button",
                                 {
                                   type: "button",
+                                  className: "dsh-fs-btn dsh-fs-btn-tomorrow",
+                                  "data-fs-no-auto-cancel": "true",
+                                  onClick: () =>
+                                    void store.postAction({
+                                      action: "snoozeTomorrow",
+                                      sessionId: item.sessionId,
+                                    }),
+                                },
+                                "🌙 明日再办",
+                              ),
+                              h(
+                                "button",
+                                {
+                                  type: "button",
                                   className: "dsh-fs-btn dsh-fs-btn-primary",
+                                  "data-fs-no-auto-cancel": "true",
                                   onClick: () =>
                                     void store.postAction({
                                       action: "archive",
@@ -2029,6 +2112,20 @@ window.__ModuleLoader__.load({
                                     }),
                                 },
                                 "✅ 归档",
+                              ),
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "dsh-fs-btn",
+                                  "data-fs-no-auto-cancel": "true",
+                                  onClick: () =>
+                                    void store.postPin({
+                                      sessionId: item.sessionId,
+                                      action: "unpin",
+                                    }),
+                                },
+                                "✖ 取消督办",
                               ),
                             ),
                           );
@@ -2040,7 +2137,7 @@ window.__ModuleLoader__.load({
                     h(
                       "span",
                       { className: "dsh-fs-shortcut-hint" },
-                      "快捷键：Esc 撤销/退回 · ⌥⇧R 退回 · ⌥⇧S 缓刑 · ⌥⇧D 归档",
+                      "快捷键：Esc 撤销退回/关面板 · ⌥⇧D 作战室 · ⌥⇧R 退回 · ⌥⇧S 缓刑 · ⌥⇧A 归档",
                     ),
                     h(
                       "button",
@@ -2068,7 +2165,7 @@ window.__ModuleLoader__.load({
         const cfg = snap.snapshot?.config || {
           enabled: true,
           autoReturnOnSubmit: true,
-          autoReturnDelayMs: 300,
+          autoReturnDelayMs: 1200,
           idleGuardMs: 2000,
           snoozeMinutes: 5,
           procrastinationThreshold: 3,
@@ -2248,7 +2345,7 @@ window.__ModuleLoader__.load({
                       key: ms,
                       type: "button",
                       className: "dsh-fs-seg-btn",
-                      "data-active": String((cfg.autoReturnDelayMs ?? 300) === ms),
+                      "data-active": String((cfg.autoReturnDelayMs ?? 1200) === ms),
                       onClick: () => void store.postConfig({ autoReturnDelayMs: ms }),
                     },
                     `${ms / 1000}s`,
@@ -2742,39 +2839,88 @@ window.__ModuleLoader__.load({
       }
 
       let keydownListener = null;
+      let pointerdownListener = null;
+      let lastAutoCancelledReturnKey = null;
+
+      function triggerPendingReturnCancelOnce(pending) {
+        if (!pending) return;
+        const key = `${pending.sessionId || ""}:${pending.scheduledAt || ""}`;
+        if (lastAutoCancelledReturnKey === key) return;
+        lastAutoCancelledReturnKey = key;
+        void store.postAction({ action: "cancelReturn" });
+      }
+
       if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
         keydownListener = (evt) => {
           const cur = store.getState();
+          const activeSid = cur.snapshot?.activeSession?.sessionId || null;
+          const hasPendingReturn = Boolean(cur.pendingReturn);
+          if (!hasPendingReturn) {
+            lastAutoCancelledReturnKey = null;
+          }
+          const action = matchFocusShortcut(evt, {
+            hasActiveSession: Boolean(activeSid),
+            hasPendingReturn,
+          });
+          if (action === "cancelReturn") {
+            evt.preventDefault?.();
+            triggerPendingReturnCancelOnce(cur.pendingReturn);
+            return;
+          }
           if (
             cur.overviewOpen &&
             (evt?.key === "Escape" || evt?.code === "Escape") &&
             !isEditableEventTarget(evt?.target) &&
             !evt?.isComposing &&
-            !cur.pendingReturn
+            !hasPendingReturn
           ) {
             evt.preventDefault?.();
             store.setOverviewOpen(false);
             return;
           }
-          const activeSid = cur.snapshot?.activeSession?.sessionId || null;
-          const action = matchFocusShortcut(evt, {
-            hasActiveSession: Boolean(activeSid),
-            hasPendingReturn: Boolean(cur.pendingReturn),
-          });
-          if (!action) return;
-          evt.preventDefault?.();
-          if (action === "cancelReturn") {
-            void store.postAction({ action: "cancelReturn" });
-          } else if (action === "dismiss" && activeSid) {
+          if (action === "toggleOverview") {
+            evt.preventDefault?.();
+            store.toggleOverview();
+            return;
+          }
+          if (action === "dismiss" && activeSid) {
+            evt.preventDefault?.();
             void store.postAction({ action: "dismiss", sessionId: activeSid });
-          } else if (action === "snooze" && activeSid) {
+            return;
+          }
+          if (action === "snooze" && activeSid) {
+            evt.preventDefault?.();
             const mins = cur.snapshot?.config?.snoozeMinutes ?? 5;
             void store.postAction({ action: "snooze", sessionId: activeSid, minutes: mins });
-          } else if (action === "archive" && activeSid) {
+            return;
+          }
+          if (action === "archive" && activeSid) {
+            evt.preventDefault?.();
             void store.postAction({ action: "archive", sessionId: activeSid });
+            return;
+          }
+          if (
+            hasPendingReturn &&
+            shouldAutoCancelReturnOnKeydown(evt, {
+              hasActiveSession: Boolean(activeSid),
+              hasPendingReturn: true,
+            })
+          ) {
+            triggerPendingReturnCancelOnce(cur.pendingReturn);
+          }
+        };
+        pointerdownListener = (evt) => {
+          const cur = store.getState();
+          if (!cur.pendingReturn) {
+            lastAutoCancelledReturnKey = null;
+            return;
+          }
+          if (shouldAutoCancelReturnOnPointerdown(evt, { hasPendingReturn: true })) {
+            triggerPendingReturnCancelOnce(cur.pendingReturn);
           }
         };
         window.addEventListener("keydown", keydownListener);
+        window.addEventListener("pointerdown", pointerdownListener, true);
       }
 
       let cleanedUp = false;
@@ -2788,6 +2934,14 @@ window.__ModuleLoader__.load({
         ) {
           window.removeEventListener("keydown", keydownListener);
           keydownListener = null;
+        }
+        if (
+          pointerdownListener &&
+          typeof window !== "undefined" &&
+          typeof window.removeEventListener === "function"
+        ) {
+          window.removeEventListener("pointerdown", pointerdownListener, true);
+          pointerdownListener = null;
         }
         for (const dispose of disposers) {
           try {
@@ -2825,6 +2979,8 @@ window.__ModuleLoader__.load({
     exports.formatSummonOriginText = formatSummonOriginText;
     exports.isEditableEventTarget = isEditableEventTarget;
     exports.matchFocusShortcut = matchFocusShortcut;
+    exports.shouldAutoCancelReturnOnKeydown = shouldAutoCancelReturnOnKeydown;
+    exports.shouldAutoCancelReturnOnPointerdown = shouldAutoCancelReturnOnPointerdown;
     exports.sortSessionsForOverview = sortSessionsForOverview;
     exports.formatCircuitNotice = formatCircuitNotice;
     exports.shouldWarnAccessibilityRevoked = shouldWarnAccessibilityRevoked;

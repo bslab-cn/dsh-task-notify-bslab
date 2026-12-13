@@ -36,8 +36,11 @@ import { createMetricsTracker } from "./lib/metrics.js";
 import { buildDoctorReport, formatDoctorMarkdown } from "./lib/doctor.js";
 import {
   didTickMutateSnapshot,
+  diffSessionTransition,
   isSceneDecisionChanged,
+  parseAgentErrorPayload,
   pickConfigPatch,
+  pruneOrphanPinnedSessions,
   resolveSessionMeta,
 } from "./lib/host-helpers.js";
 import { registerFocusSlashCommand } from "./lib/slash-command.js";
@@ -61,6 +64,8 @@ const ACTION_ALIAS = Object.freeze({
   "test-return": "testReturn",
   "summon-now": "summon",
   "cancel-return": "cancelReturn",
+  "keep-on-primary": "keepOnPrimary",
+  "keep_on_primary": "keepOnPrimary",
   "snooze-tomorrow": "snoozeTomorrow",
   "reset-bridge": "resetBridge",
   "reset-metrics": "resetMetrics",
@@ -775,8 +780,26 @@ export function createFocusSummonController(ctx, options = {}) {
     replyJson(res, 200, { ok: true, report, markdown: formatDoctorMarkdown(report) });
   }
 
+  let lastOrphanReconcileAt = 0;
+
+  function reconcileOrphanPinnedSessions({ persist = true, broadcast = false } = {}) {
+    if (disposed) return 0;
+    const now = nowFn();
+    lastOrphanReconcileAt = now;
+    const removedCount = pruneOrphanPinnedSessions({ ctx, sm, now });
+    if (removedCount > 0) {
+      bumpStateVersion();
+      syncPreviewHudHideIfNone(now);
+      if (persist) persistence.schedulePersist({ urgent: false });
+      syncScheduler();
+      if (broadcast) broadcastState({ immediate: true });
+    }
+    return removedCount;
+  }
+
   async function handleStateRequest(req, res) {
     if (!enforceMethodAndOrigin(req, res, { method: "GET", checkOrigin: false })) return;
+    reconcileOrphanPinnedSessions({ persist: true, broadcast: false });
     const params = parseQueryParams(req.url);
     const force = params.get("force") === "1" || params.get("force") === "true";
     const bridgeStatus = await refreshBridgeStatus(force);
@@ -940,7 +963,10 @@ export function createFocusSummonController(ctx, options = {}) {
     const rawAction = String(body.action || "").trim();
     const action = ACTION_ALIAS[rawAction] || rawAction;
     const snap = sm.getSnapshot(nowFn());
-    const targetSid = String(bodySessionId || snap.activeSummonedSessionId || "").trim();
+    let targetSid = String(bodySessionId || snap.activeSummonedSessionId || "").trim();
+    if (action === "keepOnPrimary" && !targetSid) {
+      targetSid = String(windowOps.getPendingReturn()?.sessionId || "").trim();
+    }
 
     if (action === "resetMetrics") {
       metrics.reset();
@@ -1036,6 +1062,22 @@ export function createFocusSummonController(ctx, options = {}) {
           metrics.recordResponse(actNow - beforeEntry.summonedAt);
         }
         metrics.recordArchive(actNow);
+      }
+    } else if (action === "keepOnPrimary") {
+      const cancelledPending = cancelPendingReturn({ broadcast: false });
+      result = sm.keepOnPrimary(targetSid, actNow);
+      if (result?.ok) {
+        if (typeof bridge?.keepOnPrimary === "function") {
+          try {
+            await bridge.keepOnPrimary();
+            cachedBridgeAt = 0;
+          } catch {
+            // 忽略桥接清理异常，状态机仍保持主屏留屏
+          }
+        }
+      } else if (cancelledPending) {
+        bumpStateVersion();
+        broadcastState({ immediate: true });
       }
     } else if (action === "dismiss" || action === "return") {
       if (targetSid && snap.pinnedSessions.some((s) => s.sessionId === targetSid)) {
@@ -1178,36 +1220,15 @@ export function createFocusSummonController(ctx, options = {}) {
       }
     }
     syncPreviewHudHideIfNone(now);
-    const phaseChanged = beforeEntry.phase !== afterEntry?.phase;
-    const activeChanged = beforeSnap.activeSummonedSessionId !== afterSnap.activeSummonedSessionId;
-    const triggerChanged =
-      beforeEntry.triggerReason !== afterEntry?.triggerReason ||
-      beforeEntry.triggerDetail !== afterEntry?.triggerDetail ||
-      beforeEntry.blockingKind !== afterEntry?.blockingKind ||
-      Boolean(beforeEntry.previewActive) !== Boolean(afterEntry?.previewActive);
-    const summaryOrMetaChanged =
-      beforeEntry.lastSummary !== afterEntry?.lastSummary ||
-      beforeEntry.title !== afterEntry?.title ||
-      beforeEntry.cwd !== afterEntry?.cwd;
-    const snoozeChanged =
-      (beforeEntry.snoozeCount ?? 0) !== (afterEntry?.snoozeCount ?? 0) ||
-      Boolean(beforeEntry.procrastinationWarning) !== Boolean(afterEntry?.procrastinationWarning);
-
-    const hasMeaningfulChange =
-      effects.length > 0 ||
-      phaseChanged ||
-      activeChanged ||
-      triggerChanged ||
-      summaryOrMetaChanged ||
-      snoozeChanged;
+    const diff = diffSessionTransition(beforeEntry, afterEntry, beforeSnap, afterSnap);
+    const hasMeaningfulChange = effects.length > 0 || diff.hasMeaningfulChange;
     if (!hasMeaningfulChange) {
       persistence.recordSkippedUnchanged();
       return;
     }
 
     bumpStateVersion();
-    const isCriticalTransition =
-      effects.length > 0 || phaseChanged || activeChanged || triggerChanged || snoozeChanged;
+    const isCriticalTransition = effects.length > 0 || diff.isCriticalTransition;
 
     persistence.schedulePersist({ urgent: isCriticalTransition });
 
@@ -1215,7 +1236,7 @@ export function createFocusSummonController(ctx, options = {}) {
     if (effects.length > 0) {
       void runEffects(effects);
     }
-    if (phaseChanged || effects.length > 0) {
+    if (diff.phaseChanged || effects.length > 0) {
       syncScheduler();
     }
     if (stateVersion === versionBeforeEffects) {
@@ -1230,6 +1251,9 @@ export function createFocusSummonController(ctx, options = {}) {
     const sessionId =
       typeof rawId === "string" || typeof rawId === "number" ? String(rawId).trim() : "";
     if (!sessionId) return;
+    if (event?.type === "session/deleted" || nowFn() - lastOrphanReconcileAt >= 2000) {
+      reconcileOrphanPinnedSessions({ persist: true, broadcast: true });
+    }
     const meta = resolveSessionMeta(ctx, session, sessionId);
     policySync.maybeAutoPin(sessionId, event, meta);
     dispatchSessionEvent(sessionId, event, meta);
@@ -1237,37 +1261,9 @@ export function createFocusSummonController(ctx, options = {}) {
 
   function onAgentError(payloadOrSession, maybeEvent) {
     if (disposed) return;
-    if (!payloadOrSession || typeof payloadOrSession !== "object") return;
-    const rawId =
-      payloadOrSession.sessionId ??
-      payloadOrSession.session?.header?.id ??
-      payloadOrSession.session?.id ??
-      payloadOrSession.header?.id ??
-      payloadOrSession.id ??
-      maybeEvent?.sessionId;
-    const sessionId =
-      typeof rawId === "string" || typeof rawId === "number" ? String(rawId).trim() : "";
-    if (!sessionId) return;
-
-    const sessionObj =
-      payloadOrSession.session && typeof payloadOrSession.session === "object"
-        ? payloadOrSession.session
-        : payloadOrSession.header || payloadOrSession.id
-          ? payloadOrSession
-          : null;
-    const meta = resolveSessionMeta(ctx, sessionObj, sessionId);
-
-    let rawData = {};
-    if (maybeEvent && typeof maybeEvent === "object") {
-      rawData =
-        maybeEvent.data && typeof maybeEvent.data === "object" ? maybeEvent.data : maybeEvent;
-    } else if (payloadOrSession.data && typeof payloadOrSession.data === "object") {
-      rawData = payloadOrSession.data;
-    } else {
-      rawData = payloadOrSession;
-    }
-
-    dispatchSessionEvent(sessionId, { type: "agent/error", data: rawData }, meta);
+    const parsed = parseAgentErrorPayload(ctx, payloadOrSession, maybeEvent);
+    if (!parsed) return;
+    dispatchSessionEvent(parsed.sessionId, parsed.event, parsed.meta);
   }
 
   async function commitSlashMutation(res, changed) {
@@ -1375,6 +1371,7 @@ export function createFocusSummonController(ctx, options = {}) {
     const cmdDispose = registerSlashCommand(ctx);
     if (typeof cmdDispose === "function") activeDisposers.push(cmdDispose);
 
+    reconcileOrphanPinnedSessions({ persist: true, broadcast: false });
     syncScheduler();
 
     if (typeof ctx.effect === "function") {
@@ -1394,6 +1391,7 @@ export function createFocusSummonController(ctx, options = {}) {
     onAgentError,
     runSchedulerTick,
     syncScheduler,
+    reconcileOrphanPinnedSessions,
     handleStateRequest,
     handleEventsRequest,
     handlePinRequest,

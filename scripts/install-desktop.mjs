@@ -127,7 +127,7 @@ function buildMarkedPatchBlock() {
     "    idleGuardMs: 2000",
     "    previewLeadMs: 3000",
     "    snoozeMinutes: 5",
-    "    autoReturnDelayMs: 300",
+    "    autoReturnDelayMs: 1200",
     "    maxPinnedSessions: 2",
     "    autoReturnOnSubmit: true",
     "    warpCursor: false",

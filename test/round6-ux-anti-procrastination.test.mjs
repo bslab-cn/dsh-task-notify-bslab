@@ -158,8 +158,8 @@ function createHostHarness({ config = {} } = {}) {
   };
 }
 
-test("第6轮配置：保留默认退回延迟 300ms 并支持防拖延阈值与明日恢复时刻钳位", () => {
-  assert.equal(DEFAULT_CONFIG.autoReturnDelayMs, 300);
+test("第6轮配置：默认退回延迟 1200ms 并支持防拖延阈值与明日恢复时刻钳位", () => {
+  assert.equal(DEFAULT_CONFIG.autoReturnDelayMs, 1200);
   assert.equal(DEFAULT_CONFIG.procrastinationThreshold, 3);
   assert.equal(DEFAULT_CONFIG.tomorrowResumeHour, 9);
   assert.equal(DEFAULT_CONFIG.tomorrowResumeMinute, 30);
@@ -256,13 +256,14 @@ test("状态机防拖延追踪：连续缓刑累计、持久化水合保留、�
   assert.equal(snap.pinnedSessions[0].snoozeCount, 3);
   assert.equal(snap.pinnedSessions[0].procrastinationWarning, true);
 
-  // 导出与水合后仍保留连续缓刑次数
+  // 导出与水合后仍保留连续缓刑次数与 snoozed 状态
   const exported = sm.exportPersistedState();
   const smRestored = createFocusSummonStateMachine();
   smRestored.hydratePersistedState(exported, wake3 + 200);
   const restoredItem = smRestored.getSnapshot(wake3 + 200).pinnedSessions.find((s) => s.sessionId === "s1");
   assert.equal(restoredItem.snoozeCount, 3);
   assert.equal(restoredItem.procrastinationWarning, true);
+  assert.equal(restoredItem.phase, "snoozed");
 
   // goal 自动消息不应清零 snoozeCount（且该自动续跑中间轮的 turn/end 应按第 1 轮规则跳过）
   smRestored.handleSessionEvent("s1", GOAL_MSG, {}, wake3 + 300);
@@ -272,13 +273,13 @@ test("状态机防拖延追踪：连续缓刑累计、持久化水合保留、�
     3,
   );
 
-  // 普通轮完工再次被拉起后，收到人工 user/message 才彻底清零 snoozeCount
-  smRestored.handleSessionEvent("s1", TURN_END, {}, wake3 + 400);
-  smRestored.evaluateTick({ idleMs: 1000, now: wake3 + 1000 });
-  assert.equal(smRestored.getSnapshot(wake3 + 1000).activeSession.procrastinationWarning, true);
+  // 缓刑到期后自动被拉起，收到人工 user/message 才彻底清零 snoozeCount
+  const wakeAfterRestore = wake3 + 5 * 60_000 + 200;
+  smRestored.evaluateTick({ idleMs: 1000, now: wakeAfterRestore });
+  assert.equal(smRestored.getSnapshot(wakeAfterRestore).activeSession.procrastinationWarning, true);
 
-  smRestored.handleSessionEvent("s1", USER_MSG, {}, wake3 + 1500);
-  const afterHuman = smRestored.getSnapshot(wake3 + 1500).pinnedSessions.find((s) => s.sessionId === "s1");
+  smRestored.handleSessionEvent("s1", USER_MSG, {}, wakeAfterRestore + 500);
+  const afterHuman = smRestored.getSnapshot(wakeAfterRestore + 500).pinnedSessions.find((s) => s.sessionId === "s1");
   assert.equal(afterHuman.snoozeCount, 0);
   assert.equal(afterHuman.procrastinationWarning, false);
 
@@ -383,11 +384,18 @@ test("Client 纯函数：绝不劫持输入框打字、快捷键优先级及督�
   assert.equal(isEditableEventTarget({ tagName: "SELECT" }), true);
   assert.equal(isEditableEventTarget({ tagName: "DIV", isContentEditable: true }), true);
 
-  // 2. matchFocusShortcut：输入框与输入法合成期绝不拦截
+  // 2. matchFocusShortcut：输入框内非组合快捷键不拦截，但 pendingReturn 期间允许 Esc 撤销退回；输入法合成期不拦截
   assert.equal(
     matchFocusShortcut(
       { key: "Escape", target: { tagName: "TEXTAREA" } },
       { hasActiveSession: true, hasPendingReturn: true },
+    ),
+    "cancelReturn",
+  );
+  assert.equal(
+    matchFocusShortcut(
+      { key: "Escape", target: { tagName: "TEXTAREA" } },
+      { hasActiveSession: true, hasPendingReturn: false },
     ),
     null,
   );
@@ -406,7 +414,7 @@ test("Client 纯函数：绝不劫持输入框打字、快捷键优先级及督�
     null,
   );
 
-  // Escape 优先级：先取消 pendingReturn，否则退回活跃督办会话
+  // Escape：仅在 pendingReturn 期间触发 cancelReturn，移除裸按 Esc 踢窗
   assert.equal(
     matchFocusShortcut(
       { key: "Escape", target: { tagName: "BODY" } },
@@ -419,7 +427,7 @@ test("Client 纯函数：绝不劫持输入框打字、快捷键优先级及督�
       { key: "Escape", target: { tagName: "BODY" } },
       { hasActiveSession: true, hasPendingReturn: false },
     ),
-    "dismiss",
+    null,
   );
   assert.equal(
     matchFocusShortcut(
@@ -429,7 +437,7 @@ test("Client 纯函数：绝不劫持输入框打字、快捷键优先级及督�
     null,
   );
 
-  // Alt+Shift+R / S / D
+  // Alt+Shift+R / S / A / D
   assert.equal(
     matchFocusShortcut(
       { altKey: true, shiftKey: true, code: "KeyR", target: { tagName: "DIV" } },
@@ -446,12 +454,19 @@ test("Client 纯函数：绝不劫持输入框打字、快捷键优先级及督�
   );
   assert.equal(
     matchFocusShortcut(
-      { altKey: true, shiftKey: true, code: "KeyD", target: { tagName: "DIV" } },
+      { altKey: true, shiftKey: true, code: "KeyA", target: { tagName: "DIV" } },
       { hasActiveSession: true, hasPendingReturn: false },
     ),
     "archive",
   );
-  // 带 ctrlKey / metaKey 或无活跃会话时不触发
+  assert.equal(
+    matchFocusShortcut(
+      { altKey: true, shiftKey: true, code: "KeyD", target: { tagName: "DIV" } },
+      { hasActiveSession: true, hasPendingReturn: false },
+    ),
+    "toggleOverview",
+  );
+  // 带 ctrlKey / metaKey 或无活跃会话时，除 toggleOverview 外不触发
   assert.equal(
     matchFocusShortcut(
       { altKey: true, shiftKey: true, ctrlKey: true, code: "KeyS", target: { tagName: "DIV" } },
@@ -461,10 +476,17 @@ test("Client 纯函数：绝不劫持输入框打字、快捷键优先级及督�
   );
   assert.equal(
     matchFocusShortcut(
-      { altKey: true, shiftKey: true, code: "KeyD", target: { tagName: "DIV" } },
+      { altKey: true, shiftKey: true, code: "KeyA", target: { tagName: "DIV" } },
       { hasActiveSession: false, hasPendingReturn: false },
     ),
     null,
+  );
+  assert.equal(
+    matchFocusShortcut(
+      { altKey: true, shiftKey: true, code: "KeyD", target: { tagName: "DIV" } },
+      { hasActiveSession: false, hasPendingReturn: false },
+    ),
+    "toggleOverview",
   );
 
   // 3. sortSessionsForOverview：summoned > waiting_idle > snoozed > watching，同级按 pinnedAt 升序

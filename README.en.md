@@ -21,7 +21,7 @@ Async AI agent workflows fail less from capability limits and more from attentio
 
 - **Opt-in only**: Only pinned focus threads are watched; ordinary chats never trigger popups.
 - **Typing-safe native HUD (macOS)**: While you are actively typing, a non-activating frosted HUD bar slides up along the bottom edge of your primary display without stealing keyboard focus. Only after you pause for the configured idle guard (default 2s) does DSH move to center stage.
-- **Auto-return & focus restoration**: After you approve or send the next prompt, DSH glides back to its exact previous coordinates on the side monitor (with a cancellable 300ms safety window) and restores focus to the app you were using before.
+- **Auto-return & focus restoration**: After you approve or send the next prompt, DSH glides back to its exact previous coordinates on the side monitor (with a cancellable 1200ms safety window) and restores focus to the app you were using before.
 - **Anti-procrastination loop**: Snooze for 5 minutes or until tomorrow morning (`09:30`), inspect everything in the Focus War Room overlay, and only release the thread when you explicitly archive it.
 
 ---
@@ -79,10 +79,11 @@ npm run uninstall:desktop
 - `/focus status` / `/focus stats` / `/focus doctor` — View queue, local metrics, or 7-check redacted diagnostics
 
 ### Keyboard Shortcuts (never hijacks inputs or editors)
-- `Esc` — Close overview overlay or cancel a pending auto-return
+- `Esc` — Close overview overlay, or cancel a pending auto-return (works even while typing in the input box during countdown)
+- `Alt + Shift + D` — Toggle Focus War Room overview overlay
 - `Alt + Shift + R` — Return active window to side monitor
 - `Alt + Shift + S` — Snooze active thread
-- `Alt + Shift + D` — Toggle Focus War Room overview overlay
+- `Alt + Shift + A` — Archive active supervised session
 
 ---
 

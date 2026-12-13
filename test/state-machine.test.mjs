@@ -217,11 +217,12 @@ test("approval/asked 与 approval/resolved 闭环及缓刑到期再唤醒", () =
   // 未到期不触发
   assert.deepEqual(sm.evaluateTick({ idleMs: 5000, now: 2000 + 4 * 60_000 }), []);
 
-  // 5 分钟到期后重新跃迁并拉回主屏
+  // 5 分钟到期后重新跃迁并拉回主屏（保留原非空 triggerReason="approval" 与 snoozeExpired 标记）
   const wakeEffects = sm.evaluateTick({ idleMs: 5000, now: 2000 + 5 * 60_000 });
   assert.equal(wakeEffects.length, 1);
   assert.equal(wakeEffects[0].type, "summon_window");
-  assert.equal(wakeEffects[0].triggerReason, "snooze-expired");
+  assert.equal(wakeEffects[0].triggerReason, "approval");
+  assert.equal(sm.getSnapshot(2000 + 5 * 60_000).activeSession.snoozeExpired, true);
 
   // 审批通过后退回副屏
   const resolveEffects = sm.handleSessionEvent("a1", { type: "approval/resolved" }, {}, 400_000);
@@ -277,15 +278,16 @@ test("多督办线程排队平滑交接与持久化水合恢复", () => {
   assert.deepEqual(archRes.effects, [{ type: "focus_session", sessionId: "s2" }]);
   assert.equal(sm.getSnapshot(3000).activeSummonedSessionId, "s2");
 
-  // 持久化导出与新实例恢复：保留钉选清单与配置，但重启时全部安全复位为 watching，绝不乱糊脸
+  // 持久化导出与新实例恢复：保留钉选清单、配置与待办态，summoned 降级为 waiting_idle 且 5 秒内静默缓冲不乱糊脸
   const exported = sm.exportPersistedState();
   const sm2 = createFocusSummonStateMachine();
   sm2.hydratePersistedState(exported, 4000);
   const restored = sm2.getSnapshot(4000);
   assert.equal(restored.pinnedCount, 1);
   assert.equal(restored.pinnedSessions[0].sessionId, "s2");
-  assert.equal(restored.pinnedSessions[0].phase, "watching");
+  assert.equal(restored.pinnedSessions[0].phase, "waiting_idle");
   assert.equal(restored.activeSummonedSessionId, null);
+  assert.deepEqual(sm2.evaluateTick({ idleMs: 5000, now: 4100 }), []);
 
   // 手动立即拉起 & 收尾全部归档
   const s3Pin = sm2.pinSession("s3", { title: "三号" }, 4100);

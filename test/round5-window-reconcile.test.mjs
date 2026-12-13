@@ -190,12 +190,13 @@ test("缓刑模式：手动推回后自动转入缓刑，到期再次唤醒", ()
   assert.deepEqual(sm.evaluateTick({ idleMs: 9999, now: 7000 + 60_000 }), []);
   assert.equal(sm.getSessionPhase("s1"), "snoozed");
 
-  // 到期转 waiting_idle 并在空闲达标时再次拉起
+  // 到期转 waiting_idle 并在空闲达标时再次拉起（保留原 triggerReason 并置 snoozeExpired）
   const expired = sm.evaluateTick({ idleMs: 9999, now: 7000 + 3 * 60_000 });
   assert.equal(expired.length, 1);
   assert.equal(expired[0].type, "summon_window");
   snap = sm.getSnapshot(7000 + 3 * 60_000);
-  assert.equal(snap.activeSession.triggerReason, "snooze-expired");
+  assert.equal(snap.activeSession.triggerReason, "turn-end");
+  assert.equal(snap.activeSession.snoozeExpired, true);
 });
 
 test("关闭对账开关后不做任何物理态对账", () => {
