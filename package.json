@@ -22,7 +22,9 @@
     "native/macos-window-bridge.swift",
     "native/macos-preview-hud.swift",
     "scripts/",
-    "README.md"
+    "LICENSE",
+    "README.md",
+    "README.en.md"
   ],
   "engines": {
     "dsh": ">=0.2.2-rc.5"
