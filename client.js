@@ -3345,6 +3345,7 @@ window.__ModuleLoader__.load({
 
       if (ctx && typeof ctx.effect === "function") {
         ctx.effect(() => cleanup);
+        return undefined;
       }
 
       return cleanup;

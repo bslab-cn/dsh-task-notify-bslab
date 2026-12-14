@@ -49,6 +49,7 @@ import {
   pruneOrphanPinnedSessions,
   resolveSchedulerPlan,
   resolveSessionMeta,
+  safeCtxGet,
 } from "./lib/host-helpers.js";
 import { registerFocusSlashCommand } from "./lib/slash-command.js";
 import { createPolicyIntegrator } from "./lib/external-policy.js";
@@ -1121,8 +1122,8 @@ export function createFocusSummonController(ctx, options = {}) {
   }
 
   function registerRoutesOn(targetCtx) {
-    const webServer = targetCtx?.get?.("webServer") ?? targetCtx?.webServer;
-    const connection = targetCtx?.get?.("connection") ?? targetCtx?.connection;
+    const webServer = safeCtxGet(targetCtx, "webServer");
+    const connection = safeCtxGet(targetCtx, "connection");
     if (!webServer || typeof webServer.register !== "function") {
       return [];
     }
@@ -1153,7 +1154,11 @@ export function createFocusSummonController(ctx, options = {}) {
           });
         }),
       });
-      if (typeof dispose === "function") disposers.push(dispose);
+      if (typeof dispose === "function") {
+        disposers.push(dispose);
+      } else if (dispose && typeof dispose.dispose === "function") {
+        disposers.push(() => dispose.dispose());
+      }
     }
     return disposers;
   }
@@ -1285,34 +1290,44 @@ export function createFocusSummonController(ctx, options = {}) {
 
   function start() {
     let routesRegistered = false;
+    let commandRegistered = false;
 
-    const directWs = ctx?.get?.("webServer") ?? ctx?.webServer;
-    const directConn = ctx?.get?.("connection") ?? ctx?.connection;
-    if (directWs && directConn) {
+    const mountRoutesOnScope = (scope) => {
+      if (routesRegistered || disposed) return false;
+      const ws = safeCtxGet(scope, "webServer");
+      const conn = safeCtxGet(scope, "connection");
+      if (!ws || !conn) return false;
       routesRegistered = true;
-      activeDisposers.push(...registerRoutesOn(ctx));
-    }
+      const registerAll = () => {
+        const routeDisposers = registerRoutesOn(scope);
+        return () => {
+          for (const d of routeDisposers) {
+            try {
+              if (typeof d === "function") d();
+              else d?.dispose?.();
+            } catch {
+              // 忽略卸载清理异常
+            }
+          }
+        };
+      };
+      if (typeof scope?.effect === "function") {
+        scope.effect(registerAll);
+      } else {
+        activeDisposers.push(registerAll());
+      }
+      return true;
+    };
 
+    mountRoutesOnScope(ctx);
     if (!routesRegistered && typeof ctx?.inject === "function") {
       const injectDispose = ctx.inject(["webServer", "connection"], (sub) => {
-        if (routesRegistered || disposed) return;
-        const subWs = sub?.get?.("webServer") ?? sub?.webServer;
-        const subConn = sub?.get?.("connection") ?? sub?.connection;
-        if (!subWs || !subConn) return;
-        routesRegistered = true;
-        const routeDisposers = registerRoutesOn(sub);
-        if (typeof sub.effect === "function") {
-          sub.effect(() => () => {
-            for (const d of routeDisposers) d();
-          });
-        } else {
-          activeDisposers.push(...routeDisposers);
-        }
+        mountRoutesOnScope(sub);
       });
       if (typeof injectDispose === "function") activeDisposers.push(injectDispose);
     }
 
-    if (typeof ctx.on === "function") {
+    if (typeof ctx?.on === "function") {
       const evtDispose = ctx.on("session/event", onSessionEvent);
       if (typeof evtDispose === "function") activeDisposers.push(evtDispose);
       const errDispose = ctx.on("agent/error", onAgentError);
@@ -1327,13 +1342,39 @@ export function createFocusSummonController(ctx, options = {}) {
     process.on("beforeExit", onBeforeExit);
     activeDisposers.push(() => process.off("beforeExit", onBeforeExit));
 
-    const cmdDispose = registerSlashCommand(ctx);
-    if (typeof cmdDispose === "function") activeDisposers.push(cmdDispose);
+    const mountSlashOnScope = (scope) => {
+      if (commandRegistered || disposed) return false;
+      const cmdDispose = registerSlashCommand(scope);
+      if (!cmdDispose) return false;
+      commandRegistered = true;
+      const releaseCmd = () => {
+        try {
+          if (typeof cmdDispose === "function") cmdDispose();
+          else cmdDispose?.dispose?.();
+        } catch {
+          // 忽略斜杠命令卸载异常
+        }
+      };
+      if (typeof scope?.effect === "function") {
+        scope.effect(() => releaseCmd);
+      } else {
+        activeDisposers.push(releaseCmd);
+      }
+      return true;
+    };
+
+    mountSlashOnScope(ctx);
+    if (!commandRegistered && typeof ctx?.inject === "function") {
+      const cmdInjectDispose = ctx.inject(["commands"], (sub) => {
+        mountSlashOnScope(sub);
+      });
+      if (typeof cmdInjectDispose === "function") activeDisposers.push(cmdInjectDispose);
+    }
 
     reconcileOrphanPinnedSessions({ persist: true, broadcast: false });
     syncScheduler();
 
-    if (typeof ctx.effect === "function") {
+    if (typeof ctx?.effect === "function") {
       ctx.effect(() => cleanup);
     }
 
@@ -1386,7 +1427,11 @@ export function createFocusSummonController(ctx, options = {}) {
 
 export function apply(ctx, config) {
   const controller = createFocusSummonController(ctx, { config });
-  return controller.start();
+  const cleanup = controller.start();
+  if (typeof ctx?.effect === "function") {
+    return undefined;
+  }
+  return cleanup;
 }
 
 export default { name, inject, apply };
