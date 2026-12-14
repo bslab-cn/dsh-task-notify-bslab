@@ -21,6 +21,24 @@ window.__ModuleLoader__.load({
     // 纯辅助函数（同步导出以便 Node 单元测试）
     // =========================================================================
 
+    function safeCtxGet(targetCtx, key) {
+      if (!targetCtx) return null;
+      try {
+        if (typeof targetCtx.get === "function") {
+          const val = targetCtx.get(key);
+          if (val !== undefined) return val;
+        }
+      } catch {
+        // 忽略未注入服务访问异常
+      }
+      try {
+        if (key in targetCtx) return targetCtx[key];
+      } catch {
+        // 忽略 Cordis 严格代理抛错
+      }
+      return null;
+    }
+
     function formatPhaseBadge(phase, snoozeRemainingMs = 0) {
       switch (phase) {
         case "watching":
@@ -1151,11 +1169,12 @@ window.__ModuleLoader__.load({
           ? Number(options.titleBlinkIntervalMs)
           : 1000;
 
+      const ctxFetch = safeCtxGet(ctx, "fetch");
       const fetchImpl =
         typeof options?.fetch === "function"
           ? options.fetch
-          : typeof ctx?.fetch === "function"
-            ? ctx.fetch
+          : typeof ctxFetch === "function"
+            ? ctxFetch
             : typeof fetch === "function"
               ? fetch
               : null;
@@ -1180,15 +1199,8 @@ window.__ModuleLoader__.load({
 
       function resolveEventSourceCtor() {
         if (typeof options?.EventSource === "function") return options.EventSource;
-        if (typeof ctx?.EventSource === "function") return ctx.EventSource;
-        if (typeof ctx?.get === "function") {
-          try {
-            const fromCtx = ctx.get("EventSource");
-            if (typeof fromCtx === "function") return fromCtx;
-          } catch {
-            // 忽略未注册的 EventSource 服务
-          }
-        }
+        const fromCtx = safeCtxGet(ctx, "EventSource");
+        if (typeof fromCtx === "function") return fromCtx;
         if (typeof window !== "undefined" && typeof window.EventSource === "function") {
           return window.EventSource;
         }
