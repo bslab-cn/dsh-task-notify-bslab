@@ -16,6 +16,8 @@
         enableNativeBridge: true
         enableNativeHud: true
         assistUnpinnedBlocking: true
+        summonPresentation: "in_place_flash"
+        autoPinLongTurnSec: 15
         # 防社死智能避让（锁屏 / 系统认证弹窗 / 全屏独占 / 会议录屏 / 免打扰时段）
         avoidWhenLocked: true
         avoidWhenFullscreen: true

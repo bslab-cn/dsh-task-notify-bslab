@@ -38,6 +38,7 @@ import {
   ACTION_ALIAS,
   clampSceneBypassMinutes,
   createHudSyncCoordinator,
+  createLongTurnAutoPinTracker,
   didTickMutateSnapshot,
   diffSessionTransition,
   isPreviewHudAvailable,
@@ -237,6 +238,13 @@ export function createFocusSummonController(ctx, options = {}) {
     persistence,
     bumpStateVersion,
     broadcastState,
+  });
+
+  const longTurnTracker = createLongTurnAutoPinTracker({
+    sm,
+    isManuallyUnpinned: (sid) => policySync.isManuallyUnpinned(sid),
+    metrics,
+    nowFn,
   });
 
   function getSseStats() {
@@ -679,6 +687,7 @@ export function createFocusSummonController(ctx, options = {}) {
     });
     if (desiredMode === schedulerMode) return;
     hudSync.dispose();
+    longTurnTracker.clear();
     preFocusSessionId = null;
     if (schedulerTimer !== null) {
       clearInterval(schedulerTimer);
@@ -1216,6 +1225,7 @@ export function createFocusSummonController(ctx, options = {}) {
     }
     const meta = resolveSessionMeta(ctx, session, sessionId);
     policySync.maybeAutoPin(sessionId, event, meta);
+    longTurnTracker.maybeAutoPin(sessionId, event, meta);
     dispatchSessionEvent(sessionId, event, meta);
     hudSync.onUnpinnedSessionEvent(sessionId, event, meta);
   }
@@ -1268,6 +1278,7 @@ export function createFocusSummonController(ctx, options = {}) {
       // 忽略 HUD 回收异常
     }
     hudSync.dispose();
+    longTurnTracker.clear();
     preFocusSessionId = null;
     if (schedulerTimer !== null) {
       clearInterval(schedulerTimer);

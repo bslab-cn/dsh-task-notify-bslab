@@ -46,6 +46,7 @@ struct CLIOptions {
     var targetPid: Int32? = nil
     var promptAX: Bool = false
     var forceResize: Bool = false
+    var inPlace: Bool = false
 }
 
 // MARK: - 主程序入口（兼容 Swift 6 严格并发检查）
@@ -273,6 +274,44 @@ enum FocusSummonBridgeCLI {
         unminimizeIfNeeded(win)
         let screens = NSScreen.screens
         let isDual = screens.count > 1
+
+        // 原地置顶不抢焦点模式：绝不搬移屏幕、绝不改窗口尺寸，只原地浮到最上层
+        if opts.inPlace {
+            if dshApp.isHidden {
+                dshApp.unhide()
+            }
+            let frontBefore = NSWorkspace.shared.frontmostApplication
+            let frontIsOther = (frontBefore != nil && frontBefore?.processIdentifier != dshApp.processIdentifier)
+            var raised = (AXUIElementPerformAction(win, kAXRaiseAction as CFString) == .success)
+            var focusRestored = false
+
+            // 双屏且前台在其他应用时：短促抬升确保副屏 DSH 越过同屏遮挡窗口，随后立即把焦点还给主屏工作软件
+            if isDual && frontIsOther {
+                _ = dshApp.activate(options: [])
+                _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                usleep(20_000)
+                if let prev = frontBefore {
+                    focusRestored = prev.activate(options: [])
+                }
+                raised = true
+            }
+
+            let cur = readAXRect(win)
+            var inPlacePayload: [String: Any] = [
+                "ok": true,
+                "mode": isDual ? "dual" : "single",
+                "inPlace": true,
+                "preservedLayout": true,
+                "raised": raised,
+                "focusRestored": focusRestored,
+                "accessibilityTrusted": true
+            ]
+            if let cur = cur {
+                inPlacePayload["targetFrame"] = rectToDict(cur)
+            }
+            emitJSON(inPlacePayload)
+            return 0
+        }
 
         // 热拔插自愈：单屏下残留的副屏坐标已失效，立即清理防止越界
         if !isDual && state.savedSidecarFrame != nil {
@@ -675,6 +714,9 @@ enum FocusSummonBridgeCLI {
                 index += 1
             case "--force-resize":
                 opts.forceResize = true
+                index += 1
+            case "--in-place":
+                opts.inPlace = true
                 index += 1
             default:
                 index += 1

@@ -680,6 +680,40 @@ window.__ModuleLoader__.load({
           font-size: 12px;
         }
 
+        @keyframes dsh-fs-flash-pulse {
+          0%, 100% {
+            box-shadow:
+              inset 0 0 0 3px var(--dsh-fs-flash-color, rgba(59, 130, 246, 0.92)),
+              inset 0 0 26px var(--dsh-fs-flash-glow, rgba(59, 130, 246, 0.42));
+            opacity: 1;
+          }
+          50% {
+            box-shadow:
+              inset 0 0 0 6px var(--dsh-fs-flash-color, rgba(59, 130, 246, 0.98)),
+              inset 0 0 48px var(--dsh-fs-flash-glow, rgba(59, 130, 246, 0.68));
+            opacity: 0.72;
+          }
+        }
+        .dsh-fs-flash-frame {
+          position: fixed;
+          inset: 0;
+          pointer-events: none;
+          z-index: 1049;
+          border-radius: 10px;
+          --dsh-fs-flash-color: rgba(59, 130, 246, 0.92);
+          --dsh-fs-flash-glow: rgba(59, 130, 246, 0.45);
+          animation: dsh-fs-flash-pulse 1.05s ease-in-out infinite;
+        }
+        .dsh-fs-flash-frame[data-reason="approval"],
+        .dsh-fs-flash-frame[data-reason="question"],
+        .dsh-fs-flash-frame[data-reason="error"] {
+          --dsh-fs-flash-color: rgba(245, 158, 11, 0.96);
+          --dsh-fs-flash-glow: rgba(245, 158, 11, 0.52);
+        }
+        .dsh-fs-banner-flashing {
+          box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.45), 0 10px 30px rgba(0, 0, 0, 0.25);
+        }
+
         .dsh-fs-overlay-root {
           position: fixed;
           inset: 0;
@@ -1935,9 +1969,28 @@ window.__ModuleLoader__.load({
         const bypassRemainingMs = useSceneBypassRemaining(snap.sceneBypassUntil);
         const hasBypassableDeferred = hasBypassableDeferredSession(snap.snapshot, snap.sceneGuard);
         const [collapsedBannerKey, setCollapsedBannerKey] = ReactMod.useState(null);
+        const [ackedFlashKey, setAckedFlashKey] = ReactMod.useState(null);
         const activeBannerKey = active
           ? `${active.sessionId}:${active.summonToken || ""}`
           : null;
+        const isInPlaceFlashActive = Boolean(
+          active &&
+            activeBannerKey &&
+            ackedFlashKey !== activeBannerKey &&
+            (active.summonOrigin === "in_place_flash" || cfg.summonPresentation === "in_place_flash"),
+        );
+
+        ReactMod.useEffect(() => {
+          if (!isInPlaceFlashActive || typeof window === "undefined") return;
+          const stopFlash = () => setAckedFlashKey(activeBannerKey);
+          window.addEventListener("pointerdown", stopFlash, true);
+          window.addEventListener("keydown", stopFlash, true);
+          return () => {
+            window.removeEventListener("pointerdown", stopFlash, true);
+            window.removeEventListener("keydown", stopFlash, true);
+          };
+        }, [isInPlaceFlashActive, activeBannerKey]);
+
         const bannerCollapsed =
           Boolean(activeBannerKey) &&
           typeof collapsedBannerKey === "string" &&
@@ -1964,12 +2017,19 @@ window.__ModuleLoader__.load({
         return h(
           "div",
           { className: "dsh-fs-overlay-root" },
+          isInPlaceFlashActive
+            ? h("div", {
+                className: "dsh-fs-flash-frame",
+                "data-reason": active?.triggerReason || "turn-end",
+                "aria-hidden": "true",
+              })
+            : null,
           active
             ? bannerCollapsed
               ? h(
                   "div",
                   {
-                    className: "dsh-fs-banner dsh-fs-banner-collapsed",
+                    className: `dsh-fs-banner dsh-fs-banner-collapsed${isInPlaceFlashActive ? " dsh-fs-banner-flashing" : ""}`,
                     onMouseEnter: () => {
                       if (snap.pendingReturn) {
                         void store.postAction({ action: "cancelReturn" });
@@ -2520,6 +2580,8 @@ window.__ModuleLoader__.load({
           procrastinationThreshold: 3,
           maxPinnedSessions: 2,
           assistUnpinnedBlocking: true,
+          summonPresentation: "in_place_flash",
+          autoPinLongTurnSec: 15,
           enableWebNotification: true,
           enableSoundCue: false,
         };
@@ -2899,6 +2961,58 @@ window.__ModuleLoader__.load({
                       : null,
                 )
               : null,
+            h(
+              "div",
+              { className: "dsh-fs-row" },
+              h("span", { className: "dsh-fs-label" }, "呈报方式"),
+              h(
+                "div",
+                { className: "dsh-fs-seg" },
+                [
+                  { value: "in_place_flash", label: "原地置顶闪动（不抢焦点）" },
+                  { value: "move_to_primary", label: "跨屏拉至主屏" },
+                ].map((opt) =>
+                  h(
+                    "button",
+                    {
+                      key: opt.value,
+                      type: "button",
+                      className: "dsh-fs-seg-btn",
+                      "data-active": String((cfg.summonPresentation || "move_to_primary") === opt.value),
+                      onClick: () => void store.postConfig({ summonPresentation: opt.value }),
+                    },
+                    opt.label,
+                  ),
+                ),
+              ),
+            ),
+            h(
+              "div",
+              { className: "dsh-fs-row" },
+              h("span", { className: "dsh-fs-label" }, "长任务自动纳管（免点督办）"),
+              h(
+                "div",
+                { className: "dsh-fs-seg" },
+                [
+                  { value: 0, label: "关闭" },
+                  { value: 10, label: "10秒" },
+                  { value: 15, label: "15秒" },
+                  { value: 30, label: "30秒" },
+                ].map((opt) =>
+                  h(
+                    "button",
+                    {
+                      key: String(opt.value),
+                      type: "button",
+                      className: "dsh-fs-seg-btn",
+                      "data-active": String((Number(cfg.autoPinLongTurnSec) || 0) === opt.value),
+                      onClick: () => void store.postConfig({ autoPinLongTurnSec: opt.value }),
+                    },
+                    opt.label,
+                  ),
+                ),
+              ),
+            ),
             renderToggleRow(
               `主屏原生防打字 HUD 浮条（绝不抢焦点${snap.hud?.binaryBuilt ? " · 已就绪" : ""}）`,
               "enableNativeHud",

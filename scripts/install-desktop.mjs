@@ -136,6 +136,8 @@ function buildMarkedPatchBlock() {
     "    enableNativeBridge: true",
     "    enableNativeHud: true",
     "    assistUnpinnedBlocking: true",
+    '    summonPresentation: "in_place_flash"',
+    "    autoPinLongTurnSec: 15",
     "    avoidWhenLocked: true",
     "    avoidWhenFullscreen: true",
     "    avoidMeetingApps: true",
