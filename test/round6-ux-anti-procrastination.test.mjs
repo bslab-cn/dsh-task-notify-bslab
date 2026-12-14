@@ -461,12 +461,12 @@ test("Client 纯函数：绝不劫持输入框打字、快捷键优先级及督�
   );
   assert.equal(
     matchFocusShortcut(
-      { altKey: true, shiftKey: true, code: "KeyD", target: { tagName: "DIV" } },
+      { metaKey: true, shiftKey: true, code: "KeyD", target: { tagName: "DIV" } },
       { hasActiveSession: true, hasPendingReturn: false },
     ),
     "toggleOverview",
   );
-  // 带 ctrlKey / metaKey 或无活跃会话时，除 toggleOverview 外不触发
+  // 带 ctrlKey / metaKey 或无活跃会话时，除 Cmd+Shift+D(toggleOverview) 外不触发
   assert.equal(
     matchFocusShortcut(
       { altKey: true, shiftKey: true, ctrlKey: true, code: "KeyS", target: { tagName: "DIV" } },
@@ -483,7 +483,7 @@ test("Client 纯函数：绝不劫持输入框打字、快捷键优先级及督�
   );
   assert.equal(
     matchFocusShortcut(
-      { altKey: true, shiftKey: true, code: "KeyD", target: { tagName: "DIV" } },
+      { metaKey: true, shiftKey: true, code: "KeyD", target: { tagName: "TEXTAREA" } },
       { hasActiveSession: false, hasPendingReturn: false },
     ),
     "toggleOverview",

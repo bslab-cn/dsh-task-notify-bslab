@@ -490,10 +490,13 @@ window.__ModuleLoader__.load({
         return null;
       }
 
+      if (event.metaKey && event.shiftKey && !event.altKey && !event.ctrlKey) {
+        if (code === "KeyD" || key.toLowerCase() === "d") return "toggleOverview";
+      }
+
       if (isEditableEventTarget(event.target)) return null;
 
       if (event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey) {
-        if (code === "KeyD") return "toggleOverview";
         if (code === "KeyR" && hasActiveSession) return "dismiss";
         if (code === "KeyS" && hasActiveSession) return "snooze";
         if (code === "KeyA" && hasActiveSession) return "archive";
@@ -516,7 +519,13 @@ window.__ModuleLoader__.load({
       }
       if (event.altKey && event.shiftKey && !event.metaKey && !event.ctrlKey) {
         const code = typeof event.code === "string" ? event.code : "";
-        if (code === "KeyR" || code === "KeyS" || code === "KeyA" || code === "KeyD") {
+        if (code === "KeyR" || code === "KeyS" || code === "KeyA") {
+          return false;
+        }
+      }
+      if (event.metaKey && event.shiftKey && !event.altKey && !event.ctrlKey) {
+        const code = typeof event.code === "string" ? event.code : "";
+        if (code === "KeyD" || key.toLowerCase() === "d") {
           return false;
         }
       }
@@ -2476,7 +2485,7 @@ window.__ModuleLoader__.load({
                     h(
                       "span",
                       { className: "dsh-fs-shortcut-hint" },
-                      "快捷键：Esc 撤销退回/关面板 · ⌥⇧D 作战室 · ⌥⇧R 退回 · ⌥⇧S 缓刑 · ⌥⇧A 归档",
+                      "快捷键：Esc 撤销退回/关面板 · ⌘⇧D 作战室 · ⌥⇧R 退回 · ⌥⇧S 缓刑 · ⌥⇧A 归档",
                     ),
                     h(
                       "button",

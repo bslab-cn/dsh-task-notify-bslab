@@ -550,7 +550,7 @@ test("P0-1 & P0-2｜前端 UI 常驻「🌙 明日再办」「📌 留在主屏�
   );
   assert.equal(
     matchFocusShortcut(
-      { altKey: true, shiftKey: true, code: "KeyD", target: { tagName: "BODY" } },
+      { metaKey: true, shiftKey: true, code: "KeyD", target: { tagName: "BODY" } },
       { hasActiveSession: false, hasPendingReturn: false },
     ),
     "toggleOverview",
@@ -683,7 +683,7 @@ test("P0-1 & P0-2｜前端 UI 常驻「🌙 明日再办」「📌 留在主屏�
     assert.ok(buttonTexts.some((t) => t.includes("取消督办")));
     // 作战室底栏快捷键文案同步
     const hintText = nodeText(tree);
-    assert.match(hintText, /⌥⇧D 作战室/);
+    assert.match(hintText, /⌘⇧D 作战室/);
     assert.match(hintText, /⌥⇧A 归档/);
   } finally {
     cleanup();
