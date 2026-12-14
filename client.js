@@ -680,6 +680,114 @@ window.__ModuleLoader__.load({
           font-size: 12px;
         }
 
+        @keyframes dsh-fs-sidebar-bounce {
+          0%, 100% {
+            transform: translateY(0);
+            box-shadow:
+              0 0 0 1.5px var(--dsh-fs-card-ring, rgba(59, 130, 246, 0.85)),
+              0 6px 18px var(--dsh-fs-card-glow, rgba(59, 130, 246, 0.28));
+          }
+          35% {
+            transform: translateY(-4px);
+            box-shadow:
+              0 0 0 2.5px var(--dsh-fs-card-ring, rgba(59, 130, 246, 1)),
+              0 10px 26px var(--dsh-fs-card-glow, rgba(59, 130, 246, 0.48));
+          }
+          65% {
+            transform: translateY(-1px);
+          }
+        }
+        @keyframes dsh-fs-dot-blink {
+          0%, 100% { opacity: 1; transform: scale(1); }
+          50% { opacity: 0.35; transform: scale(1.35); }
+        }
+        .dsh-fs-sidebar-dock {
+          position: fixed;
+          top: 48px;
+          left: 10px;
+          width: 244px;
+          z-index: 1060;
+          pointer-events: none;
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .dsh-fs-sidebar-card {
+          pointer-events: auto;
+          cursor: pointer;
+          text-align: left;
+          padding: 9px 11px;
+          border-radius: 10px;
+          background: var(--dsw-alias-bg-elevated, rgba(28, 32, 42, 0.96));
+          color: var(--dsw-alias-label-primary, #f8fafc);
+          border: 1px solid var(--dsh-fs-card-ring, rgba(59, 130, 246, 0.72));
+          backdrop-filter: blur(14px);
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+          --dsh-fs-card-ring: rgba(59, 130, 246, 0.85);
+          --dsh-fs-card-glow: rgba(59, 130, 246, 0.34);
+          animation: dsh-fs-sidebar-bounce 1.25s ease-in-out infinite;
+        }
+        .dsh-fs-sidebar-card[data-reason="approval"],
+        .dsh-fs-sidebar-card[data-reason="question"],
+        .dsh-fs-sidebar-card[data-reason="error"] {
+          --dsh-fs-card-ring: rgba(245, 158, 11, 0.92);
+          --dsh-fs-card-glow: rgba(245, 158, 11, 0.42);
+        }
+        .dsh-fs-sidebar-card:hover {
+          animation-play-state: paused;
+          filter: brightness(1.06);
+        }
+        .dsh-fs-sidebar-card-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+        }
+        .dsh-fs-sidebar-card-status {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          font-size: 11px;
+          font-weight: 600;
+          color: var(--dsh-fs-card-ring, #60a5fa);
+        }
+        .dsh-fs-sidebar-dot {
+          width: 7px;
+          height: 7px;
+          border-radius: 999px;
+          background: var(--dsh-fs-card-ring, #60a5fa);
+          animation: dsh-fs-dot-blink 0.9s ease-in-out infinite;
+        }
+        .dsh-fs-sidebar-card-title {
+          font-size: 12.5px;
+          font-weight: 600;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .dsh-fs-sidebar-card-detail {
+          font-size: 11px;
+          opacity: 0.78;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .dsh-fs-sidebar-close {
+          border: none;
+          background: transparent;
+          color: inherit;
+          opacity: 0.65;
+          cursor: pointer;
+          padding: 0 3px;
+          font-size: 12px;
+          line-height: 1;
+        }
+        .dsh-fs-sidebar-close:hover {
+          opacity: 1;
+        }
+
         @keyframes dsh-fs-flash-pulse {
           0%, 100% {
             box-shadow:
@@ -1430,7 +1538,11 @@ window.__ModuleLoader__.load({
           ? `${nextActiveId}:${nextActiveSession?.summonToken || nextActiveSession?.summonedAt || nextActiveSession?.waitingSince || ""}`
           : null;
 
-        if (preFocusSid && preFocusSid !== lastPreFocusedId) {
+        const isSidebarBounceMode =
+          nextSnap?.config?.summonPresentation === "sidebar_pin_bounce" ||
+          nextActiveSession?.summonOrigin === "sidebar_pin_bounce";
+
+        if (!isSidebarBounceMode && preFocusSid && preFocusSid !== lastPreFocusedId) {
           lastPreFocusedId = preFocusSid;
           try {
             ctx?.get?.("uiWorkspace")?.openSession?.(preFocusSid);
@@ -1441,7 +1553,7 @@ window.__ModuleLoader__.load({
 
         if (shouldAutoOpenSummonedSession(prevActiveId, nextActiveId) && autoOpenKey !== lastAutoOpenedKey) {
           lastAutoOpenedKey = autoOpenKey;
-          if (nextActiveId !== lastPreFocusedId) {
+          if (!isSidebarBounceMode && nextActiveId !== lastPreFocusedId) {
             try {
               ctx?.get?.("uiWorkspace")?.openSession?.(nextActiveId);
             } catch {
@@ -1973,8 +2085,16 @@ window.__ModuleLoader__.load({
         const activeBannerKey = active
           ? `${active.sessionId}:${active.summonToken || ""}`
           : null;
+        const isSidebarBounceMode = Boolean(
+          cfg.summonPresentation === "sidebar_pin_bounce" ||
+            active?.summonOrigin === "sidebar_pin_bounce",
+        );
+        const sidebarReadySessions = isSidebarBounceMode
+          ? pinnedSessions.filter((s) => s && s.phase === "summoned")
+          : [];
         const isInPlaceFlashActive = Boolean(
-          active &&
+          !isSidebarBounceMode &&
+            active &&
             activeBannerKey &&
             ackedFlashKey !== activeBannerKey &&
             (active.summonOrigin === "in_place_flash" || cfg.summonPresentation === "in_place_flash"),
@@ -2017,6 +2137,60 @@ window.__ModuleLoader__.load({
         return h(
           "div",
           { className: "dsh-fs-overlay-root" },
+          isSidebarBounceMode && sidebarReadySessions.length > 0
+            ? h(
+                "div",
+                { className: "dsh-fs-sidebar-dock", "aria-live": "polite" },
+                sidebarReadySessions.slice(0, 4).map((item) => {
+                  const summary = selectDisplaySummary(item) || "点击查看详情";
+                  return h(
+                    "div",
+                    {
+                      key: `${item.sessionId}:${item.summonToken || ""}`,
+                      className: "dsh-fs-sidebar-card",
+                      "data-reason": item.triggerReason || "turn-end",
+                      role: "button",
+                      tabIndex: 0,
+                      onClick: () => {
+                        openSession(item.sessionId);
+                        void store.postAction({
+                          action: "dismiss",
+                          sessionId: item.sessionId,
+                        });
+                      },
+                    },
+                    h(
+                      "div",
+                      { className: "dsh-fs-sidebar-card-head" },
+                      h(
+                        "span",
+                        { className: "dsh-fs-sidebar-card-status" },
+                        h("span", { className: "dsh-fs-sidebar-dot" }),
+                        formatTriggerLabel(item.triggerReason),
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "dsh-fs-sidebar-close",
+                          title: "忽略提醒",
+                          onClick: (ev) => {
+                            ev.stopPropagation();
+                            void store.postAction({
+                              action: "dismiss",
+                              sessionId: item.sessionId,
+                            });
+                          },
+                        },
+                        "✕",
+                      ),
+                    ),
+                    h("div", { className: "dsh-fs-sidebar-card-title" }, item.title || item.sessionId),
+                    h("div", { className: "dsh-fs-sidebar-card-detail" }, summary),
+                  );
+                }),
+              )
+            : null,
           isInPlaceFlashActive
             ? h("div", {
                 className: "dsh-fs-flash-frame",
@@ -2024,7 +2198,7 @@ window.__ModuleLoader__.load({
                 "aria-hidden": "true",
               })
             : null,
-          active
+          active && !isSidebarBounceMode
             ? bannerCollapsed
               ? h(
                   "div",
@@ -2580,7 +2754,7 @@ window.__ModuleLoader__.load({
           procrastinationThreshold: 3,
           maxPinnedSessions: 2,
           assistUnpinnedBlocking: true,
-          summonPresentation: "in_place_flash",
+          summonPresentation: "sidebar_pin_bounce",
           autoPinLongTurnSec: 15,
           enableWebNotification: true,
           enableSoundCue: false,
@@ -2969,7 +3143,8 @@ window.__ModuleLoader__.load({
                 "div",
                 { className: "dsh-fs-seg" },
                 [
-                  { value: "in_place_flash", label: "原地置顶闪动（不抢焦点）" },
+                  { value: "sidebar_pin_bounce", label: "左侧工作区置顶跳动（零打断）" },
+                  { value: "in_place_flash", label: "原地窗口闪动" },
                   { value: "move_to_primary", label: "跨屏拉至主屏" },
                 ].map((opt) =>
                   h(

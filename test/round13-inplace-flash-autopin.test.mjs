@@ -136,3 +136,25 @@ test("Host 集成：长任务自动纳管（15s 阈值）区分短闲聊与长�
     ctrl.cleanup();
   }
 });
+
+test("sidebar_pin_bounce 模式：绝不发 summon_window 挪窗，零打断仅在左侧工作区顶部跳动提示", () => {
+  const sm = createFocusSummonStateMachine({
+    summonPresentation: "sidebar_pin_bounce",
+    idleGuardMs: 2000,
+    previewLeadMs: 1200,
+  });
+  sm.pinSession("s-bg-done", { title: "后台已完成项目" }, 1000);
+  sm.handleSessionEvent("s-bg-done", { type: "turn/end", data: { reason: { kind: "completed" } } }, {}, 2000);
+
+  const effects = sm.evaluateTick({
+    idleMs: 0,
+    hudAvailable: true,
+    sceneDecision: { allowed: true },
+    windowState: { dshOnPrimary: false, dshIsFrontmost: false },
+    now: 2100,
+  });
+  assert.equal(effects.length, 1);
+  assert.equal(effects[0].type, "focus_session");
+  assert.equal(effects[0].reason, "sidebar_pin_bounce");
+  assert.equal(sm.getSnapshot(2100).activeSession?.summonOrigin, "sidebar_pin_bounce");
+});
