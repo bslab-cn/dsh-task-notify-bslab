@@ -715,11 +715,12 @@ window.__ModuleLoader__.load({
         }
         .dsh-fs-sidebar-dock {
           position: fixed;
-          top: 46px;
+          top: 58px;
           left: 12px;
           width: 224px;
-          z-index: 1060;
+          z-index: 9999;
           pointer-events: none;
+          -webkit-app-region: no-drag;
           display: flex;
           flex-direction: column;
           gap: 6px;
@@ -728,6 +729,7 @@ window.__ModuleLoader__.load({
           position: relative;
           overflow: hidden;
           pointer-events: auto;
+          -webkit-app-region: no-drag;
           cursor: pointer;
           text-align: left;
           padding: 8px 10px 8px 13px;
@@ -832,15 +834,23 @@ window.__ModuleLoader__.load({
           text-overflow: ellipsis;
         }
         .dsh-fs-sidebar-close {
+          position: relative;
+          z-index: 2;
           border: none;
           background: transparent;
           color: var(--dsw-alias-label-secondary, #64748b);
-          opacity: 0.45;
+          opacity: 0.6;
           cursor: pointer;
-          padding: 1px 4px;
+          -webkit-app-region: no-drag;
+          width: 22px;
+          height: 22px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
           border-radius: 6px;
-          font-size: 11px;
+          font-size: 12px;
           line-height: 1;
+          flex: 0 0 auto;
           transition: opacity 0.15s ease, background 0.15s ease;
         }
         .dsh-fs-sidebar-card:hover .dsh-fs-sidebar-close {
@@ -2145,6 +2155,7 @@ window.__ModuleLoader__.load({
         const hasBypassableDeferred = hasBypassableDeferredSession(snap.snapshot, snap.sceneGuard);
         const [collapsedBannerKey, setCollapsedBannerKey] = ReactMod.useState(null);
         const [ackedFlashKey, setAckedFlashKey] = ReactMod.useState(null);
+        const [dismissedCardKeys, setDismissedCardKeys] = ReactMod.useState(() => ({}));
         const activeBannerKey = active
           ? `${active.sessionId}:${active.summonToken || ""}`
           : null;
@@ -2152,9 +2163,21 @@ window.__ModuleLoader__.load({
           cfg.summonPresentation === "sidebar_pin_bounce" ||
             active?.summonOrigin === "sidebar_pin_bounce",
         );
+        const makeCardKey = (item) =>
+          `${item?.sessionId || ""}:${item?.summonToken || item?.summonedAt || ""}`;
         const sidebarReadySessions = isSidebarBounceMode
-          ? pinnedSessions.filter((s) => s && s.phase === "summoned")
+          ? pinnedSessions.filter(
+              (s) => s && s.phase === "summoned" && !dismissedCardKeys[makeCardKey(s)],
+            )
           : [];
+        const dismissSidebarCard = (item) => {
+          const cardKey = makeCardKey(item);
+          setDismissedCardKeys((prev) => ({ ...prev, [cardKey]: true }));
+          void store.postAction({
+            action: "dismiss",
+            sessionId: item.sessionId,
+          });
+        };
         const isInPlaceFlashActive = Boolean(
           !isSidebarBounceMode &&
             active &&
@@ -2216,10 +2239,7 @@ window.__ModuleLoader__.load({
                       tabIndex: 0,
                       onClick: () => {
                         openSession(item.sessionId);
-                        void store.postAction({
-                          action: "dismiss",
-                          sessionId: item.sessionId,
-                        });
+                        dismissSidebarCard(item);
                       },
                     },
                     h(
@@ -2237,12 +2257,10 @@ window.__ModuleLoader__.load({
                           type: "button",
                           className: "dsh-fs-sidebar-close",
                           title: "忽略提醒",
+                          onPointerDown: (ev) => ev.stopPropagation(),
                           onClick: (ev) => {
                             ev.stopPropagation();
-                            void store.postAction({
-                              action: "dismiss",
-                              sessionId: item.sessionId,
-                            });
+                            dismissSidebarCard(item);
                           },
                         },
                         "✕",
