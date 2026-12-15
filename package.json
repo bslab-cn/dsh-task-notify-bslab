@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "description": "DeepSeek Harness (DSH) Non-Intrusive Task Completion, Approval Alert & Multi-Monitor Focus Notify (BSLab Suite): frosted left-sidebar cards, 15s auto-watch for long tasks, in-place flash, macOS dual-monitor HUD & meeting/screen-share shields.",
   "author": "BSLab (dawangjiaowolaixunshan-dot) <https://bslab.cn>",
+  "icon": "./assets/icon.svg",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/dawangjiaowolaixunshan-dot/dsh-task-notify-bslab.git"
@@ -42,12 +43,15 @@
     },
     "./client": "./client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./icon": "./assets/icon.svg",
+    "./icon.svg": "./assets/icon.svg"
   },
   "files": [
     "index.js",
     "client.js",
     "cordis.patch.yml",
+    "assets/icon.svg",
     "lib/",
     "native/macos-window-bridge.swift",
     "native/macos-preview-hud.swift",
