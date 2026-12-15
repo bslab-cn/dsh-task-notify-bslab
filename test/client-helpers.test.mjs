@@ -26,16 +26,16 @@ async function loadClientModule(mockReact) {
 test("client.js 纯辅助函数：状态徽章、触发文案、倒计时与动态轮询间隔", async () => {
   const clientMod = await loadClientModule(null);
 
-  assert.equal(clientMod.formatPhaseBadge("watching").label, "护航中");
-  assert.equal(clientMod.formatPhaseBadge("waiting_idle").label, "待呈报");
-  assert.equal(clientMod.formatPhaseBadge("summoned").label, "糊脸督办");
-  assert.equal(clientMod.formatPhaseBadge("snoozed", 125_000).label, "缓刑 3m");
+  assert.equal(clientMod.formatPhaseBadge("watching").label, "监听中");
+  assert.equal(clientMod.formatPhaseBadge("waiting_idle").label, "待提醒");
+  assert.equal(clientMod.formatPhaseBadge("summoned").label, "待处理");
+  assert.equal(clientMod.formatPhaseBadge("snoozed", 125_000).label, "推迟 3m");
 
   assert.equal(clientMod.formatTriggerLabel("turn-end"), "任务完成");
   assert.equal(clientMod.formatTriggerLabel("approval"), "等待审批");
   assert.equal(clientMod.formatTriggerLabel("question"), "等待确认");
   assert.equal(clientMod.formatTriggerLabel("error"), "执行异常");
-  assert.equal(clientMod.formatTriggerLabel("snooze-expired"), "缓刑到期");
+  assert.equal(clientMod.formatTriggerLabel("snooze-expired"), "提醒到期");
 
   assert.equal(clientMod.formatCountdownText(90_000), "1 分 30 秒");
   assert.equal(clientMod.formatCountdownText(45_000), "45 秒");

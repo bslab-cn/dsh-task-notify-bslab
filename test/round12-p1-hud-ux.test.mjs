@@ -655,7 +655,7 @@ test("P1-2 & P1-1/P1-3 UI｜52px 顶栏避让、横幅折叠迷你胶囊、同�
     assert.match(settingsText, /0\.8s/);
     assert.match(settingsText, /1\.2s/);
     assert.match(settingsText, /2s/);
-    assert.match(settingsText, /未督办线程遇审批\/提问阻塞时 HUD 轻提醒/);
+    assert.match(settingsText, /未关注线程遇审批\/提问时底缘轻提醒/);
   } finally {
     cleanup();
   }

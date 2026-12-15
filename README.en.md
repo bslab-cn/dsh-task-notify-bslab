@@ -1,8 +1,8 @@
 # dsh-focus-summon
 
-> **Physical-level attention recovery plugin for DeepSeek Harness (DSH).**
+> **Non-intrusive background task completion & approval alerts for DeepSeek Harness (DSH).**
 >
-> Don't let great AI-assisted ideas die in a background tab. Pin your focus thread — when it finishes or needs approval, it cleanly glides onto your primary display once you pause typing, and returns to your side monitor the moment you submit the next turn.
+> Stay in flow while multiple AI threads work in the background. When a long task finishes, errors out, or pauses for tool approval, a clean frosted card gently appears at the top of your left sidebar — **never switching your active chat or stealing keyboard focus**. You can also switch to in-place window glow or dual-monitor primary-screen summoning in Settings.
 >
 > [简体中文文档](./README.md) · [MIT License](./LICENSE)
 
@@ -10,19 +10,20 @@
 
 ## Why This Plugin Exists
 
-Async AI agent workflows fail less from capability limits and more from attention drift:
+Async AI workflows stall for two opposite reasons:
 
-1. You kick off an important thread on your side monitor;
-2. While waiting, you switch back to your primary display;
-3. A subtle corner toast flashes when the agent finishes and gets ignored;
-4. Thirty minutes later, context is cold and the idea stalls indefinitely.
+1. A background thread finishes or blocks on an approval prompt, and a quiet corner toast gets missed for 30 minutes;
+2. An aggressive popup or forced tab switch interrupts the exact sentence you are writing right now.
 
-`dsh-focus-summon` removes the friction of returning to focus without hijacking active work:
+`dsh-focus-summon` solves both with calm, configurable attention alerts:
 
-- **Opt-in only**: Only pinned focus threads are watched; ordinary chats never trigger popups.
-- **Typing-safe native HUD (macOS)**: While you are actively typing, a non-activating frosted HUD bar slides up along the bottom edge of your primary display without stealing keyboard focus. Only after you pause for the configured idle guard (default 2s) does DSH move to center stage.
-- **Auto-return & focus restoration**: After you approve or send the next prompt, DSH glides back to its exact previous coordinates on the side monitor (with a cancellable 1200ms safety window) and restores focus to the app you were using before.
-- **Anti-procrastination loop**: Snooze for 5 minutes or until tomorrow morning (`09:30`), inspect everything in the Focus War Room overlay, and only release the thread when you explicitly archive it.
+- **Default: Left Sidebar Frosted Cards (Zero Interruption)**: Ready or approval-blocked threads float cleanly at the top of the left sidebar with theme-aware frosted glass, adaptive width, a soft ping dot, and a subtle sheen. Click a card when *you* are ready to switch — or hit `✕` to dismiss instantly.
+- **Default: 15s Long-Task & Approval Auto-Watch**: Any background turn running `>= 15s` or pausing on `approval/asked` / `ask_user` is watched automatically without needing to click **📌 Watch** every time, while quick chats stay completely silent.
+- **Three Presentation Modes in Settings**:
+  1. **Sidebar Top Cards (Default · Zero Interruption)**
+  2. **In-Place Window Flash** (stays on its current screen, no focus stealing)
+  3. **Move to Primary Display (macOS)** (typing-safe bottom HUD preview + auto-return after 1.2s with focus restoration)
+- **Smart Snooze & Privacy Guard**: Snooze for 5 minutes or until tomorrow morning (`09:30`, persisted across restarts), open the Watchlist anytime via **`Cmd+Shift+D`**, and automatically stay quiet during screen lock, fullscreen presentations, or active meetings/screen sharing (with a one-click 60m temporary bypass).
 
 ---
 

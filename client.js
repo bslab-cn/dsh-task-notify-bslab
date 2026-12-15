@@ -42,17 +42,17 @@ window.__ModuleLoader__.load({
     function formatPhaseBadge(phase, snoozeRemainingMs = 0) {
       switch (phase) {
         case "watching":
-          return { label: "护航中", tone: "watching", icon: "📌" };
+          return { label: "监听中", tone: "watching", icon: "📌" };
         case "waiting_idle":
-          return { label: "待呈报", tone: "waiting", icon: "⏳" };
+          return { label: "待提醒", tone: "waiting", icon: "⏳" };
         case "summoned":
-          return { label: "糊脸督办", tone: "summoned", icon: "🎯" };
+          return { label: "待处理", tone: "summoned", icon: "🎯" };
         case "snoozed": {
           const mins = Math.max(1, Math.ceil((Number(snoozeRemainingMs) || 0) / 60000));
-          return { label: `缓刑 ${mins}m`, tone: "snoozed", icon: "⏰" };
+          return { label: `推迟 ${mins}m`, tone: "snoozed", icon: "⏰" };
         }
         default:
-          return { label: "督办", tone: "idle", icon: "📌" };
+          return { label: "关注", tone: "idle", icon: "📌" };
       }
     }
 
@@ -67,7 +67,7 @@ window.__ModuleLoader__.load({
         case "error":
           return "执行异常";
         case "snooze-expired":
-          return "缓刑到期";
+          return "提醒到期";
         case "manual":
           return "手动拉起";
         default:
@@ -302,10 +302,10 @@ window.__ModuleLoader__.load({
       const safeTick = Number.isFinite(Number(tick)) ? Math.floor(Number(tick)) : 0;
       if (safeTick % 2 === 0) {
         const label = formatTriggerLabel(activeSession.triggerReason);
-        const title = activeSession.title || activeSession.sessionId || "督办线程";
+        const title = activeSession.title || activeSession.sessionId || "关注线程";
         return `🔔【${label}】${title}`;
       }
-      return `📌 督办待批 · ${safeBase}`;
+      return `📌 待处理 · ${safeBase}`;
     }
 
     function setAudioParam(param, value, atTime, rampTo, rampEndTime, endValue, stopTime) {
@@ -416,7 +416,7 @@ window.__ModuleLoader__.load({
       }
 
       const sessionTitle = session.title || session.sessionId;
-      const title = `📌 督办：${sessionTitle}`;
+      const title = `📌 提醒：${sessionTitle}`;
       const reasonLabel = formatTriggerLabel(session.triggerReason);
       const summary = selectDisplaySummary(session) || "等待处理";
       const body = summary === reasonLabel ? reasonLabel : `${reasonLabel} · ${summary}`;
@@ -1823,7 +1823,7 @@ window.__ModuleLoader__.load({
           }
           return data;
         } catch (err) {
-          if (!disposed) showToast(`切换督办状态失败：${err?.message || "请重试"}`);
+          if (!disposed) showToast(`切换关注状态失败：${err?.message || "请重试"}`);
           return null;
         }
       }
@@ -1867,7 +1867,7 @@ window.__ModuleLoader__.load({
           }
           return data;
         } catch (err) {
-          if (!disposed) showToast(`督办动作执行失败：${err?.message || "请重试"}`);
+          if (!disposed) showToast(`提醒操作执行失败：${err?.message || "请重试"}`);
           return null;
         }
       }
@@ -2044,7 +2044,7 @@ window.__ModuleLoader__.load({
             }
           : pinnedItem
             ? formatPhaseBadge(pinnedItem.phase, pinnedItem.snoozeRemainingMs)
-            : { label: "督办", tone: "idle", icon: "📌" };
+            : { label: "关注", tone: "idle", icon: "📌" };
 
         const handleClick = () => {
           if (isDeferred) {
@@ -2090,8 +2090,8 @@ window.__ModuleLoader__.load({
                   className: "dsh-fs-pin-btn",
                   "data-tone": badge.tone,
                   title: pinnedItem
-                    ? "点击取消当前线程的督办护航"
-                    : "开启督办护航：完工或等待审批时自动弹至主屏",
+                    ? "点击取消当前线程的完成提醒"
+                    : "开启完成提醒：后台跑完或需要审批时主动提醒你",
                   onClick: handleClick,
                 },
                 h("span", null, badge.icon),
@@ -2130,7 +2130,7 @@ window.__ModuleLoader__.load({
                   type: "button",
                   className: "dsh-fs-overview-btn",
                   "data-active": String(Boolean(snap.overviewOpen)),
-                  title: "展开督办作战室总览（管理全部已督办线程）",
+                  title: "打开关注列表（管理全部正在监听的线程）",
                   onClick: () => store.toggleOverview(),
                 },
                 `📋 ${pinnedCount}`,
@@ -2156,6 +2156,41 @@ window.__ModuleLoader__.load({
         const [collapsedBannerKey, setCollapsedBannerKey] = ReactMod.useState(null);
         const [ackedFlashKey, setAckedFlashKey] = ReactMod.useState(null);
         const [dismissedCardKeys, setDismissedCardKeys] = ReactMod.useState(() => ({}));
+        const [sidebarDockStyle, setSidebarDockStyle] = ReactMod.useState(() => ({
+          left: 12,
+          width: 224,
+        }));
+
+        ReactMod.useEffect(() => {
+          if (typeof window === "undefined" || typeof document === "undefined") return;
+          const measureSidebar = () => {
+            try {
+              const candidates = document.querySelectorAll('aside, [data-sidebar="left"], nav');
+              let best = null;
+              for (const el of candidates) {
+                const rect = el.getBoundingClientRect();
+                if (rect.left <= 24 && rect.height >= 240 && rect.width >= 40 && rect.width <= 420) {
+                  if (!best || rect.height > best.height) best = rect;
+                }
+              }
+              if (best) {
+                if (best.width < 120) {
+                  setSidebarDockStyle({ left: 12, width: 188 });
+                } else {
+                  setSidebarDockStyle({
+                    left: Math.max(8, Math.round(best.left + 10)),
+                    width: Math.max(180, Math.min(280, Math.round(best.width - 20))),
+                  });
+                }
+              }
+            } catch {
+              // 忽略测量异常，使用默认宽度
+            }
+          };
+          measureSidebar();
+          window.addEventListener("resize", measureSidebar);
+          return () => window.removeEventListener("resize", measureSidebar);
+        }, []);
         const activeBannerKey = active
           ? `${active.sessionId}:${active.summonToken || ""}`
           : null;
@@ -2226,7 +2261,14 @@ window.__ModuleLoader__.load({
           isSidebarBounceMode && sidebarReadySessions.length > 0
             ? h(
                 "div",
-                { className: "dsh-fs-sidebar-dock", "aria-live": "polite" },
+                {
+                  className: "dsh-fs-sidebar-dock",
+                  style: {
+                    left: `${sidebarDockStyle.left}px`,
+                    width: `${sidebarDockStyle.width}px`,
+                  },
+                  "aria-live": "polite",
+                },
                 sidebarReadySessions.slice(0, 4).map((item) => {
                   const summary = selectDisplaySummary(item) || "点击查看详情";
                   return h(
@@ -2329,7 +2371,7 @@ window.__ModuleLoader__.load({
                             sessionId: active.sessionId,
                           }),
                       },
-                      "✅ 归档",
+                      "✅ 完成",
                     ),
                     h(
                       "button",
@@ -2337,7 +2379,7 @@ window.__ModuleLoader__.load({
                         type: "button",
                         className: "dsh-fs-btn",
                         "data-fs-action": "expandBanner",
-                        title: "展开完整督办横幅",
+                        title: "展开完整提醒横幅",
                         onClick: () => setCollapsedBannerKey(null),
                       },
                       "▾ 展开",
@@ -2373,7 +2415,7 @@ window.__ModuleLoader__.load({
                         ? h(
                             "span",
                             { className: "dsh-fs-procrastination-pill" },
-                            `🔥 已连续缓刑 ${active.snoozeCount} 次`,
+                            `🔥 已连续推迟 ${active.snoozeCount} 次`,
                           )
                         : null,
                       formatSummonOriginText(active.summonOrigin)
@@ -2456,7 +2498,7 @@ window.__ModuleLoader__.load({
                             minutes: snoozeMins,
                           }),
                       },
-                      `⏰ 缓刑 ${snoozeMins} 分钟`,
+                      `⏰ 稍后提醒 (${snoozeMins}m)`,
                     ),
                     h(
                       "button",
@@ -2484,7 +2526,7 @@ window.__ModuleLoader__.load({
                             sessionId: active.sessionId,
                           }),
                       },
-                      "✅ 收尾归档",
+                      "✅ 标记完成",
                     ),
                     h(
                       "button",
@@ -2521,7 +2563,7 @@ window.__ModuleLoader__.load({
             ? h(
                 "div",
                 { className: "dsh-fs-alert", "data-kind": "ax-revoked" },
-                h("span", null, "⚠️ 辅助功能权限已被撤销，督办线程暂时无法自动挑窗"),
+                h("span", null, "⚠️ 辅助功能权限已被撤销，暂时无法自动调整窗口"),
                 h(
                   "button",
                   {
@@ -2568,7 +2610,7 @@ window.__ModuleLoader__.load({
                         minutes: snoozeMins,
                       }),
                   },
-                  "缓刑",
+                  "稍后",
                 ),
               )
             : null,
@@ -2592,7 +2634,7 @@ window.__ModuleLoader__.load({
                     h(
                       "div",
                       { className: "dsh-fs-overview-title" },
-                      `📌 督办作战室（${sortedOverviewSessions.length}）`,
+                      `📌 关注列表（${sortedOverviewSessions.length}）`,
                     ),
                     h(
                       "button",
@@ -2646,7 +2688,7 @@ window.__ModuleLoader__.load({
                       ? h(
                           "div",
                           { className: "dsh-fs-summary" },
-                          "暂无已点亮督办的线程。",
+                          "暂无正在监听的线程。",
                         )
                       : sortedOverviewSessions.map((item) => {
                           const itemDeferred = Boolean(
@@ -2660,8 +2702,8 @@ window.__ModuleLoader__.load({
                             : formatPhaseBadge(item.phase, item.snoozeRemainingMs);
                           const detailText =
                             item.phase === "snoozed"
-                              ? `缓刑剩余 ${formatCountdownText(item.snoozeRemainingMs)}`
-                              : selectDisplaySummary(item) || "静默护航中";
+                              ? `稍后提醒剩余 ${formatCountdownText(item.snoozeRemainingMs)}`
+                              : selectDisplaySummary(item) || "后台监听中";
 
                           return h(
                             "div",
@@ -2691,13 +2733,13 @@ window.__ModuleLoader__.load({
                                   ? h(
                                       "span",
                                       { className: "dsh-fs-procrastination-pill" },
-                                      `🔥 连续缓刑 ${item.snoozeCount} 次`,
+                                      `🔥 连续推迟 ${item.snoozeCount} 次`,
                                     )
                                   : item.snoozeCount > 0
                                     ? h(
                                         "span",
                                         { className: "dsh-fs-queue-pill" },
-                                        `缓刑 ${item.snoozeCount} 次`,
+                                        `推迟 ${item.snoozeCount} 次`,
                                       )
                                     : null,
                               ),
@@ -2746,7 +2788,7 @@ window.__ModuleLoader__.load({
                                       minutes: snoozeMins,
                                     }),
                                 },
-                                "⏰ 缓刑",
+                                "⏰ 稍后",
                               ),
                               h(
                                 "button",
@@ -2774,7 +2816,7 @@ window.__ModuleLoader__.load({
                                       sessionId: item.sessionId,
                                     }),
                                 },
-                                "✅ 归档",
+                                "✅ 完成",
                               ),
                               h(
                                 "button",
@@ -2788,7 +2830,7 @@ window.__ModuleLoader__.load({
                                       action: "unpin",
                                     }),
                                 },
-                                "✖ 取消督办",
+                                "✖ 取消关注",
                               ),
                             ),
                           );
@@ -2800,7 +2842,7 @@ window.__ModuleLoader__.load({
                     h(
                       "span",
                       { className: "dsh-fs-shortcut-hint" },
-                      "快捷键：Esc 撤销退回/关面板 · ⌘⇧D 作战室 · ⌥⇧R 退回 · ⌥⇧S 缓刑 · ⌥⇧A 归档",
+                      "快捷键：Esc 撤销退回/关面板 · ⌘⇧D 关注列表 · ⌥⇧R 退回 · ⌥⇧S 稍后 · ⌥⇧A 完成",
                     ),
                     h(
                       "button",
@@ -2810,7 +2852,7 @@ window.__ModuleLoader__.load({
                         "data-active": String(cfg.enabled !== false),
                         onClick: () => void store.postConfig({ enabled: cfg.enabled === false }),
                       },
-                      cfg.enabled !== false ? "⏸ 暂停全局督办" : "▶ 恢复全局督办",
+                      cfg.enabled !== false ? "⏸ 暂停提醒" : "▶ 恢复提醒",
                     ),
                   ),
                 ),
@@ -2929,11 +2971,11 @@ window.__ModuleLoader__.load({
             h(
               "div",
               null,
-              h("div", { className: "dsh-fs-settings-title" }, "防烂尾 · 主屏糊脸督办"),
+              h("div", { className: "dsh-fs-settings-title" }, "后台任务完成提醒（Focus Summon）"),
               h(
                 "div",
                 { className: "dsh-fs-settings-desc" },
-                "仅对主动点亮「📌 督办」的线程生效：完工或待批时弹至主屏居中，批完自动退回副屏并还原焦点。",
+                "后台长任务跑完或需要审批时，默认在左侧工作区顶部弹出清透提醒卡片（零打断），也可按需切换原地闪动或跨屏拉至主屏。",
               ),
             ),
             h(
@@ -2970,7 +3012,7 @@ window.__ModuleLoader__.load({
               ? h(
                   "div",
                   { className: "dsh-fs-alert", "data-kind": "ax-revoked" },
-                  h("span", null, "⚠️ 辅助功能权限已被撤销，当前督办线程无法自动挑至主屏"),
+                  h("span", null, "⚠️ 辅助功能权限已被撤销，当前暂时无法自动调整窗口"),
                   h(
                     "button",
                     {
@@ -3069,7 +3111,7 @@ window.__ModuleLoader__.load({
             h(
               "div",
               { className: "dsh-fs-row" },
-              h("span", null, "默认缓刑时长"),
+              h("span", null, "默认稍后提醒时长"),
               h(
                 "div",
                 { className: "dsh-fs-seg" },
@@ -3091,7 +3133,7 @@ window.__ModuleLoader__.load({
             h(
               "div",
               { className: "dsh-fs-row" },
-              h("span", null, "连续缓刑提醒阈值"),
+              h("span", null, "连续推迟提醒阈值"),
               h(
                 "div",
                 { className: "dsh-fs-seg" },
@@ -3113,7 +3155,7 @@ window.__ModuleLoader__.load({
             h(
               "div",
               { className: "dsh-fs-row" },
-              h("span", null, "建议同时督办上限（软限流）"),
+              h("span", null, "建议同时关注上限（软提醒）"),
               h(
                 "div",
                 { className: "dsh-fs-seg" },
@@ -3147,7 +3189,7 @@ window.__ModuleLoader__.load({
                     { className: "dsh-fs-seg" },
                     [
                       { value: "dismiss", label: "结束本轮" },
-                      { value: "snooze", label: "自动缓刑" },
+                      { value: "snooze", label: "自动稍后提醒" },
                     ].map((opt) =>
                       h(
                         "button",
@@ -3245,7 +3287,7 @@ window.__ModuleLoader__.load({
             h(
               "div",
               { className: "dsh-fs-row" },
-              h("span", { className: "dsh-fs-label" }, "长任务自动纳管（免点督办）"),
+              h("span", { className: "dsh-fs-label" }, "后台长任务自动提醒（免手动关注）"),
               h(
                 "div",
                 { className: "dsh-fs-seg" },
@@ -3275,7 +3317,7 @@ window.__ModuleLoader__.load({
               cfg.enableNativeHud !== false,
             ),
             renderToggleRow(
-              "未督办线程遇审批/提问阻塞时 HUD 轻提醒",
+              "未关注线程遇审批/提问时底缘轻提醒",
               "assistUnpinnedBlocking",
               cfg.assistUnpinnedBlocking !== false,
             ),
@@ -3323,7 +3365,7 @@ window.__ModuleLoader__.load({
               ? h(
                   "div",
                   { className: "dsh-fs-scene-note" },
-                  "💡 当前处于跨平台 / 降级提醒模式：督办触发时将自动通过标签页标题闪烁、桌面通知与可选轻音提醒。",
+                  "💡 当前处于跨平台 / 降级提醒模式：触发提醒时将自动通过标签页标题闪烁、桌面通知与可选轻音提示。",
                 )
               : null,
             h(
@@ -3493,7 +3535,7 @@ window.__ModuleLoader__.load({
                       { className: "dsh-fs-stat-val" },
                       `${t.archived ?? 0}（${ratePct}%）`,
                     ),
-                    h("div", { className: "dsh-fs-stat-label" }, "收尾归档"),
+                    h("div", { className: "dsh-fs-stat-label" }, "已完成"),
                   ),
                   h(
                     "div",

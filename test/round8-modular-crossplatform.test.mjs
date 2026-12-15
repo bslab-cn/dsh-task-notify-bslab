@@ -367,7 +367,7 @@ test("client.js 跨平台优雅降级：4 种降级条件、标题闪烁精准�
       { sessionId: "s1", title: "重构调度器", triggerReason: "approval" },
       1,
     ),
-    "📌 督办待批 · DeepSeek Harness",
+    "📌 待处理 · DeepSeek Harness",
   );
 
   // 3. dispatchBrowserNotification 权限守卫与点击跳转
@@ -412,7 +412,7 @@ test("client.js 跨平台优雅降级：4 种降级条件、标题闪烁精准�
     },
   });
   assert.ok(notice);
-  assert.equal(notice.title, "📌 督办：线程一");
+  assert.equal(notice.title, "📌 提醒：线程一");
   assert.match(notice.opts.body, /等待确认/);
   assert.match(notice.opts.body, /请确认下一步策略/);
   notice.onclick();
@@ -620,7 +620,7 @@ test("client.js 跨平台优雅降级：4 种降级条件、标题闪烁精准�
 
     // 等待闪烁滴答，确认出现交替标题
     await new Promise((r) => setTimeout(r, 40));
-    assert.ok(titleHistory.includes("📌 督办待批 · DeepSeek Harness 工作台"));
+    assert.ok(titleHistory.includes("📌 待处理 · DeepSeek Harness 工作台"));
 
     // 处理完毕（activeSession 清空）后，100% 精准还原原始标题
     await store.refresh(false);

@@ -1,7 +1,7 @@
 {
   "name": "dsh-focus-summon",
   "version": "0.1.0",
-  "description": "macOS Auto Window Focus & Approval Pop-up Guard for DeepSeek Harness (DSH): pops finished or approval-pending AI threads to the primary display after typing pauses, returns to the secondary monitor and restores focus once done, with non-activating HUD and screen-share shields.",
+  "description": "Non-intrusive background task completion & approval alerts for DeepSeek Harness (DSH): frosted left-sidebar cards with 15s auto-watch for long tasks, plus optional in-place window flash, dual-monitor summoning, and meeting/screen-share shields.",
   "author": "dawangjiaowolaixunshan-dot",
   "repository": {
     "type": "git",
