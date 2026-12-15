@@ -1,4 +1,4 @@
-# BSLab · 后台任务提醒与多屏专注（`dsh-task-notify-bslab` v0.1.0）
+# BSLab · 后台任务提醒与多屏专注（`dsh-task-notify-bslab` v0.1.1）
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn) | [MIT License](./LICENSE)
 >

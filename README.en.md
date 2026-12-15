@@ -1,4 +1,4 @@
-# BSLab · Non-Intrusive Task Alerts & Focus Notify (`dsh-task-notify-bslab` v0.1.0)
+# BSLab · Non-Intrusive Task Alerts & Focus Notify (`dsh-task-notify-bslab` v0.1.1)
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn) | [MIT License](./LICENSE)
 >
