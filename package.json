@@ -1,30 +1,36 @@
 {
-  "name": "dsh-focus-summon",
+  "name": "dsh-task-notify-bslab",
   "version": "0.1.0",
-  "description": "Non-intrusive background task completion & approval alerts for DeepSeek Harness (DSH): frosted left-sidebar cards with 15s auto-watch for long tasks, plus optional in-place window flash, dual-monitor summoning, and meeting/screen-share shields.",
-  "author": "dawangjiaowolaixunshan-dot",
+  "description": "DeepSeek Harness (DSH) Non-Intrusive Task Completion, Approval Alert & Multi-Monitor Focus Notify (BSLab Suite): frosted left-sidebar cards, 15s auto-watch for long tasks, in-place flash, macOS dual-monitor HUD & meeting/screen-share shields.",
+  "author": "BSLab (dawangjiaowolaixunshan-dot) <https://bslab.cn>",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dawangjiaowolaixunshan-dot/dsh-focus-summon.git"
+    "url": "git+https://github.com/dawangjiaowolaixunshan-dot/dsh-task-notify-bslab.git"
   },
-  "homepage": "https://github.com/dawangjiaowolaixunshan-dot/dsh-focus-summon#readme",
+  "homepage": "https://bslab.cn",
   "bugs": {
-    "url": "https://github.com/dawangjiaowolaixunshan-dot/dsh-focus-summon/issues"
+    "url": "https://github.com/dawangjiaowolaixunshan-dot/dsh-task-notify-bslab/issues"
   },
   "keywords": [
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
-    "focus",
-    "window",
-    "auto-focus",
-    "notification",
+    "bslab",
     "notify",
+    "notification",
+    "task-notify",
+    "task-done",
+    "approval-alert",
+    "sidebar",
+    "focus",
+    "reminder",
+    "snooze",
     "multi-monitor",
     "macos",
     "hud",
-    "productivity",
-    "attention"
+    "meeting-guard",
+    "zero-interruption",
+    "productivity"
   ],
   "type": "module",
   "license": "MIT",

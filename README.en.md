@@ -1,29 +1,34 @@
-# dsh-focus-summon
+# BSLab · Non-Intrusive Task Alerts & Focus Notify (`dsh-task-notify-bslab` v0.1.0)
 
-> **Non-intrusive background task completion & approval alerts for DeepSeek Harness (DSH).**
+> [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn) | [MIT License](./LICENSE)
 >
-> Stay in flow while multiple AI threads work in the background. When a long task finishes, errors out, or pauses for tool approval, a clean frosted card gently appears at the top of your left sidebar — **never switching your active chat or stealing keyboard focus**. You can also switch to in-place window glow or dual-monitor primary-screen summoning in Settings.
+> **Non-intrusive background task completion, approval alerts & multi-monitor focus control for DeepSeek Harness (DSH) — BSLab Suite.**
 >
-> [简体中文文档](./README.md) · [MIT License](./LICENSE)
+> Running multiple AI threads in parallel fails in two annoying ways: either a finished task or approval prompt sits unnoticed for 30 minutes, or an aggressive popup steals focus and ruins the sentence you are typing.
+>
+> `dsh-task-notify-bslab` solves both with **theme-aware frosted cards at the top of your left sidebar** — never switching your active chat, never stealing keyboard focus, automatically watching any long task (`>= 15s`) or approval prompt, staying silent during meetings/screen sharing, and persisting "Snooze until tomorrow 09:30" across restarts.
 
 ---
 
-## Why This Plugin Exists
+## Why Install It? (3-Second Comparison)
 
-Async AI workflows stall for two opposite reasons:
+| Scenario | OS Corner Toast | Aggressive Focus Popup | **`dsh-task-notify-bslab`** |
+| :--- | :--- | :--- | :--- |
+| Typing in another chat or IDE | Easily missed in the corner | Hijacks keyboard & switches tabs | **Frosted left-sidebar card with soft ping dot — zero interruption** |
+| Forgot to manually watch a thread | Stalls on approval forever | Spams even on 2s quick replies | **15s auto-watch for long tasks & approval/question blocks; silent on quick chats** |
+| In a Zoom / Teams / Screen Share | Pops up during presentation | Flashes private chat on shared screen | **Zero-permission active meeting & screen-share shield (plus 60m one-click bypass)** |
+| Busy right now, handle tomorrow | Dismissed & forgotten | Lost on restart | **Persistent Snooze & Tomorrow `09:30` resume — survives overnight restarts** |
 
-1. A background thread finishes or blocks on an approval prompt, and a quiet corner toast gets missed for 30 minutes;
-2. An aggressive popup or forced tab switch interrupts the exact sentence you are writing right now.
+### Three Presentation Modes (Settings → General)
+1. **Left Sidebar Frosted Cards (Default · Zero Interruption)** — adaptive width, follows light/dark theme, click to jump or `✕` to dismiss in 0ms;
+2. **In-Place Window Flash** — stays on its current display without stealing keyboard focus;
+3. **Move to Primary Display (macOS)** — typing-safe bottom HUD preview + auto-return after 1.2s with previous app focus restoration.
 
-`dsh-focus-summon` solves both with calm, configurable attention alerts:
-
-- **Default: Left Sidebar Frosted Cards (Zero Interruption)**: Ready or approval-blocked threads float cleanly at the top of the left sidebar with theme-aware frosted glass, adaptive width, a soft ping dot, and a subtle sheen. Click a card when *you* are ready to switch — or hit `✕` to dismiss instantly.
-- **Default: 15s Long-Task & Approval Auto-Watch**: Any background turn running `>= 15s` or pausing on `approval/asked` / `ask_user` is watched automatically without needing to click **📌 Watch** every time, while quick chats stay completely silent.
-- **Three Presentation Modes in Settings**:
-  1. **Sidebar Top Cards (Default · Zero Interruption)**
-  2. **In-Place Window Flash** (stays on its current screen, no focus stealing)
-  3. **Move to Primary Display (macOS)** (typing-safe bottom HUD preview + auto-return after 1.2s with focus restoration)
-- **Smart Snooze & Privacy Guard**: Snooze for 5 minutes or until tomorrow morning (`09:30`, persisted across restarts), open the Watchlist anytime via **`Cmd+Shift+D`**, and automatically stay quiet during screen lock, fullscreen presentations, or active meetings/screen sharing (with a one-click 60m temporary bypass).
+### BSLab DSH Plugin Suite ([bslab.cn](https://bslab.cn))
+- **`dsh-task-notify-bslab`** (this plugin): Non-intrusive task completion, approval alerts & multi-monitor focus
+- **`dsh-compact-preview-bslab`**: 65% auto `/compact`, live task progress, HTML error canvas & universal preview
+- **`dsh-image-video-canvas-bslab`**: Multi-engine AI image & video creation canvas
+- **`dsh-quota-gemini-bslab`**: Quota monitor & free Gemini hub
 
 ---
 
