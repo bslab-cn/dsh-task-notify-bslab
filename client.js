@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: "dsh-focus-summon",
+  id: "dsh-task-notify-bslab",
   factory: (require) => {
     var module = { exports: {} };
     var exports = module.exports;
@@ -13,7 +13,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    const name = "dsh-focus-summon";
+    const name = "dsh-task-notify-bslab";
     const inject = ["slots"];
     const STYLE_ELEMENT_ID = "dsh-focus-summon-ui";
 

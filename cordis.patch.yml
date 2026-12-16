@@ -1,7 +1,7 @@
 # dsh-focus-summon bundle patch
 - insert:
     - id: focus-summon
-      name: "dsh-focus-summon"
+      name: "dsh-task-notify-bslab"
       config:
         enabled: true
         idleGuardMs: 2000

@@ -14,7 +14,7 @@ async function loadClientModule(mockReact) {
   // 使用查询参数防 ESM 缓存污染多次装载
   await import(`../client.js?t=${Date.now()}-${Math.random()}`);
   assert.ok(registeredDef, "client.js 应通过 window.__ModuleLoader__.load 注册模块");
-  assert.equal(registeredDef.id, "dsh-focus-summon");
+  assert.equal(registeredDef.id, "dsh-task-notify-bslab");
 
   const exports = registeredDef.factory((id) => {
     if (id === "react") return mockReact;
@@ -85,7 +85,7 @@ test("client.js apply(ctx)：正确向三大原生插槽注册并干净卸载", 
   };
 
   const clientMod = await loadClientModule(fakeReact);
-  assert.equal(clientMod.name, "dsh-focus-summon");
+  assert.equal(clientMod.name, "dsh-task-notify-bslab");
   assert.deepEqual(clientMod.inject, ["slots"]);
 
   const registeredSlots = [];
