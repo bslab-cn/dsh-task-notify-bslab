@@ -1234,7 +1234,7 @@ export function createFocusSummonController(ctx, options = {}) {
     if (disposed) return;
     const parsed = parseAgentErrorPayload(ctx, payloadOrSession, maybeEvent);
     if (!parsed) return;
-    dispatchSessionEvent(parsed.sessionId, parsed.event, parsed.meta);
+    longTurnTracker.maybeAutoPin(parsed.sessionId, parsed.event, parsed.meta); dispatchSessionEvent(parsed.sessionId, parsed.event, parsed.meta);
   }
 
   async function commitSlashMutation(res, changed) {

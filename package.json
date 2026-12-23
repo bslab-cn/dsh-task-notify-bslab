@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-notify-bslab",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "DeepSeek Harness (DSH) Non-Intrusive Task Completion, Approval Alert & Multi-Monitor Focus Notify (BSLab Suite): frosted left-sidebar cards, 15s auto-watch for long tasks, in-place flash, macOS dual-monitor HUD & meeting/screen-share shields.",
   "author": "BSLab <https://bslab.cn>",
   "icon": "./assets/icon.svg",

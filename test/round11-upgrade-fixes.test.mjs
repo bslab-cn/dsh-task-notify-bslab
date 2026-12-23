@@ -20,12 +20,29 @@ import path from "node:path";
 
 import { createFocusSummonController } from "../index.js";
 import { writeProcrastinationSignal } from "../lib/external-policy.js";
-import { pickConfigPatch } from "../lib/host-helpers.js";
+import { createLongTurnAutoPinTracker, pickConfigPatch } from "../lib/host-helpers.js";
 import { createFocusSummonStateMachine } from "../lib/state-machine.js";
 import { createPreviewHudController } from "../lib/preview-hud.js";
 
 const TURN_END = { type: "turn/end", data: { reason: { kind: "completed" } } };
 const USER_MSG = { type: "user/message", data: { source: { kind: "human" } } };
+
+test("独立 agent/error 提醒长任务，goal 中间轮静默并保留摘要来源", () => {
+  let now = 1000;
+  const sm = createFocusSummonStateMachine({ autoPinLongTurnSec: 15 });
+  const tracker = createLongTurnAutoPinTracker({ sm, nowFn: () => now });
+  tracker.maybeAutoPin("err-session", { type: "turn/start", data: { source: { kind: "human" } } }, {});
+  now += 18_000;
+  assert.equal(tracker.maybeAutoPin("err-session", { type: "agent/error", data: { message: "failed" } }, { title: "long error", cwd: "/tmp/demo" }), true);
+  assert.equal(sm.getSnapshot(now).pinnedSessions[0].title, "long error");
+
+  const smGoal = createFocusSummonStateMachine({ autoPinLongTurnSec: 15 });
+  const goalTracker = createLongTurnAutoPinTracker({ sm: smGoal, nowFn: () => now });
+  goalTracker.maybeAutoPin("goal-session", { type: "turn/start", data: { source: { kind: "goal" } } }, {});
+  now += 18_000;
+  assert.equal(goalTracker.maybeAutoPin("goal-session", { type: "turn/end", data: { reason: { kind: "completed" } } }, {}), false);
+  assert.equal(smGoal.getSnapshot(now).pinnedCount, 0);
+});
 
 function createMockReq(body, { method = "POST", url = "/", origin = "http://127.0.0.1:3000" } = {}) {
   const req = new EventEmitter();

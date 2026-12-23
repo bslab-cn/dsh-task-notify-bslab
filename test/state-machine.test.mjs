@@ -296,3 +296,24 @@ test("多督办线程排队平滑交接与持久化水合恢复", () => {
   assert.equal(manual.effects[0].type, "summon_window");
   assert.equal(sm2.getSnapshot(4200).activeSummonedSessionId, "s3");
 });
+
+test("多项审批与问题按 callId 独立结清并跨重启、缓刑保留", () => {
+  const sm = createFocusSummonStateMachine({ snoozeMinutes: 5 });
+  sm.pinSession("multi", {}, 1000);
+  for (const [id, type] of [["a1", "approval/asked"], ["a2", "approval/asked"], ["q1", "tool/call"], ["q2", "tool/call"]]) {
+    const data = type === "tool/call" ? { id, name: "ask_question", arguments: JSON.stringify({ question: id }) } : { callId: id, message: id };
+    sm.handleSessionEvent("multi", { type, data }, {}, 1100);
+  }
+  sm.handleSessionEvent("multi", { type: "approval/resolved", data: { callId: "unrelated" } }, {}, 1200);
+  sm.handleSessionEvent("multi", { type: "approval/resolved", data: { callId: "a2" } }, {}, 1300);
+  let entry = sm.getSnapshot(1300).pinnedSessions[0];
+  assert.deepEqual(entry.blockingRequests.map((r) => r.callId), ["a1", "q1", "q2"]);
+  sm.snoozeSession("multi", 1400);
+  const persisted = sm.exportPersistedState();
+  const restored = createFocusSummonStateMachine();
+  restored.hydratePersistedState(persisted, 1500);
+  entry = restored.getSnapshot(1500).pinnedSessions[0];
+  assert.deepEqual(entry.blockingRequests.map((r) => r.callId), ["a1", "q1", "q2"]);
+  restored.handleSessionEvent("multi", { type: "tool/result", data: { callId: "q2" } }, {}, 1600);
+  assert.deepEqual(restored.getSnapshot(1600).pinnedSessions[0].blockingRequests.map((r) => r.callId), ["a1", "q1"]);
+});
