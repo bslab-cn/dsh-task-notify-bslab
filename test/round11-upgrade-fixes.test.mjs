@@ -44,6 +44,37 @@ test("独立 agent/error 提醒长任务，goal 中间轮静默并保留摘要�
   assert.equal(smGoal.getSnapshot(now).pinnedCount, 0);
 });
 
+test("正式控制器保留 goal 来源、摘要与受阻结局，并避免 agent/error 被结束事件覆盖", () => {
+  let now = 10_000;
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "dsh-controller-notify-"));
+  const ctrl = createFocusSummonController({}, { now: () => now, stateFile: path.join(tmpDir, "state.json"), config: { autoPinLongTurnSec: 15, enableNativeBridge: false, enableNativeHud: false } });
+  ctrl.stateMachine.updateConfig({ autoPinLongTurnSec: 15 });
+  const session = (id) => ({ id, header: { id }, title: id });
+  try {
+    ctrl.onSessionEvent(session("goal-mid"), { type: "user/message", data: { source: { kind: "goal" } } });
+    ctrl.onSessionEvent(session("goal-mid"), { type: "turn/start", data: {} });
+    now += 18_000;
+    ctrl.onSessionEvent(session("goal-mid"), { type: "turn/end", data: { reason: { kind: "completed" } } });
+    assert.equal(ctrl.stateMachine.getSnapshot(now).pinnedSessions.filter((x) => x.sessionId === "goal-mid").length, 0);
+
+    ctrl.onSessionEvent(session("goal-blocked"), { type: "user/message", data: { source: { kind: "goal" } } });
+    ctrl.onSessionEvent(session("goal-blocked"), { type: "turn/start", data: {} });
+    ctrl.onSessionEvent(session("goal-blocked"), { type: "assistant/message", data: { message: { content: [{ type: "text", text: "完成第一项" }] } } });
+    ctrl.onSessionEvent(session("goal-blocked"), { type: "tool/call", data: { name: "update_goal", arguments: JSON.stringify({ action: "blocked" }) } });
+    now += 18_000;
+    ctrl.onSessionEvent(session("goal-blocked"), { type: "turn/end", data: { reason: { kind: "completed" } } });
+    const blocked = ctrl.stateMachine.getSnapshot(now).pinnedSessions.find((x) => x.sessionId === "goal-blocked");
+    assert.equal(blocked.triggerReason, "error");
+    assert.equal(blocked.lastSummary, "完成第一项");
+
+    ctrl.onSessionEvent(session("err"), { type: "turn/start", data: {} });
+    now += 18_000;
+    ctrl.onAgentError({ sessionId: "err", error: "synthetic" });
+    ctrl.onSessionEvent(session("err"), { type: "turn/end", data: { reason: { kind: "completed" } } });
+    assert.equal(ctrl.stateMachine.getSnapshot(now).pinnedSessions.find((x) => x.sessionId === "err").triggerReason, "error");
+  } finally { ctrl.disposeController?.(); rmSync(tmpDir, { recursive: true, force: true }); }
+});
+
 function createMockReq(body, { method = "POST", url = "/", origin = "http://127.0.0.1:3000" } = {}) {
   const req = new EventEmitter();
   req.method = method;
