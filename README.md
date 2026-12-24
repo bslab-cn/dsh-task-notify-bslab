@@ -1,4 +1,4 @@
-# BSLab · 后台任务提醒与多屏专注（`dsh-task-notify-bslab` v0.1.1）
+# BSLab · 后台任务提醒与多屏专注（`dsh-task-notify-bslab` v0.1.4）
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn) | [MIT License](./LICENSE)
 >
@@ -22,7 +22,12 @@
 ### 10 秒快速安装
 
 ```bash
-# 在 DSH 插件市场直接搜索安装：dsh-task-notify-bslab
+# 通过 npm 安装（推荐）
+dsh plugin add dsh-task-notify-bslab
+
+# 或通过 GitHub 安装
+dsh plugin add github:bslab-cn/dsh-task-notify-bslab
+
 # 或本地一键安装到桌面端（自动备份原配置、绝不强杀运行中的 DSH）：
 npm run build:bridge && npm run install:desktop
 ```
@@ -44,7 +49,7 @@ npm run build:bridge && npm run install:desktop
 
 ---
 
-## 二、核心能力一览
+## 三、核心能力一览
 
 | 模块 | 核心特性 |
 | :--- | :--- |
@@ -60,7 +65,7 @@ npm run build:bridge && npm run install:desktop
 
 ---
 
-## 三、状态流转与系统架构
+## 四、状态流转与系统架构
 
 ```mermaid
 stateDiagram-v2
@@ -77,7 +82,7 @@ stateDiagram-v2
 ### 目录结构
 
 ```text
-dsh-focus-summon/
+dsh-task-notify-bslab/
 ├── index.js                         # Host 端总编排控制器与路由/事件注册
 ├── client.js                        # Client 端三大原生插槽 UI、SSE Store、作战室与跨平台降级
 ├── cordis.patch.yml                 # 默认插件配置声明
@@ -107,7 +112,7 @@ dsh-focus-summon/
 
 ---
 
-## 四、快速安装与使用（macOS / 桌面端）
+## 五、快速安装与使用（macOS / 桌面端）
 
 ### 1. 环境要求
 - DeepSeek Harness `>= 0.2.2-rc.5`
@@ -143,7 +148,7 @@ npm run uninstall:desktop
 
 ---
 
-## 五、斜杠命令与快捷键
+## 六、斜杠命令与快捷键
 
 ### `/focus` 斜杠命令
 - `/focus` 或 `/focus toggle`：切换当前线程的督办护航状态
@@ -166,7 +171,7 @@ npm run uninstall:desktop
 
 ---
 
-## 六、测试与质量验证
+## 七、测试与质量验证
 
 项目内置 **110 项** 自动化测试（覆盖状态机、高频事件防抖压测、SSE 实时流与背压销毁、五道防社死引擎、主屏原生 HUD 协议与 EPIPE 防护、双屏物理对账、HTTP 安全与三态熔断、跨平台降级、脱敏体检、外部策略联动以及 12 项红队并发/事务边界回归）：
 
@@ -174,11 +179,24 @@ npm run uninstall:desktop
 npm test
 ```
 
-## 七、隐私与安全边界
+## 八、隐私与安全边界
 
 - **100% 本地运行**：零云端上报、零外部账号、状态与复盘账本仅持久化在 `~/.dsh/focus-summon/state.json`（文件权限自动收敛为 `0600`）。
 - **最小权限与强鉴权**：所有 HTTP 与 SSE 路由均受 DSH 原生连接鉴权守卫保护；体检报告采用独立字段白名单脱敏，不泄露真实会话 ID、标题或本地用户路径。
 - **不强杀宿主进程**：安装与卸载脚本文明备份并提示手动重启，绝不中断正在进行的 AI 会话。
+
+## 更新日志
+
+### v0.1.4
+- 翻新中英文说明书，完善插件市场双语简介、检索热词与图标双写元数据。
+
+### v0.1.3
+- 保留目标续跑来源与任务错误摘要，提升任务追踪可靠性。
+- 修复多项审批待办和长任务通知触发与去重问题。
+
+### v0.1.2
+- `guardDshRouteHandler` 优先透传 DSH 0.3.0 peer 鉴权。
+- 统一 BSLab 仓库元数据并对齐客户端模块 ID、配置与单元测试至 `dsh-task-notify-bslab`。
 
 ## License
 

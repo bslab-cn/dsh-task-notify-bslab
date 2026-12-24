@@ -1,4 +1,4 @@
-# BSLab · Non-Intrusive Task Alerts & Focus Notify (`dsh-task-notify-bslab` v0.1.1)
+# BSLab · Non-Intrusive Task Alerts & Focus Notify (`dsh-task-notify-bslab` v0.1.4)
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn) | [MIT License](./LICENSE)
 >
@@ -51,6 +51,16 @@
 - Node.js `>= 20`
 - On macOS: Xcode Command Line Tools (`swiftc`) and Accessibility permission for native window movement
 
+### Install via npm or GitHub
+
+```bash
+# Install via npm (Recommended)
+dsh plugin add dsh-task-notify-bslab
+
+# Or install directly from GitHub
+dsh plugin add github:bslab-cn/dsh-task-notify-bslab
+```
+
 ### Build & Install to Local DSH Profile
 
 ```bash
@@ -100,6 +110,19 @@ The repository ships with **110 automated tests** covering state machine invaria
 ```bash
 npm test
 ```
+
+## Changelog
+
+### v0.1.4
+- Refreshed bilingual documentation, marketplace description, search keywords, and dual icon metadata.
+
+### v0.1.3
+- Preserved goal-resume origin and task error summaries for clearer follow-ups.
+- Fixed multiple approval pending items and long-task notification handling.
+
+### v0.1.2
+- Prioritized DSH 0.3.0 peer authentication passthrough in `guardDshRouteHandler`.
+- Unified BSLab repository metadata and aligned client module IDs, config, and unit tests to `dsh-task-notify-bslab`.
 
 ## License
 

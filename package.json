@@ -1,14 +1,14 @@
 {
   "name": "dsh-task-notify-bslab",
-  "version": "0.1.3",
-  "description": "DeepSeek Harness (DSH) Non-Intrusive Task Completion, Approval Alert & Multi-Monitor Focus Notify (BSLab Suite): frosted left-sidebar cards, 15s auto-watch for long tasks, in-place flash, macOS dual-monitor HUD & meeting/screen-share shields.",
+  "version": "0.1.4",
+  "description": "DSH 零打断后台任务完成、审批阻塞提醒与多屏专注插件（BSLab）：左侧磨砂呼吸卡片、15 秒长任务自动提醒、原地窗口脉冲、macOS 双屏原生非抢焦点 HUD、会议与投屏防社死护盾、稍后提醒与明日 09:30 跨重启续办，兼容 DSH 0.3.0。 | Non-intrusive task completion, approval alerts & multi-monitor focus notify for DeepSeek Harness: frosted sidebar cards, 15s auto-watch, macOS HUD & meeting/screen-share shields.",
   "author": "BSLab <https://bslab.cn>",
   "icon": "./assets/icon.svg",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/bslab-cn/dsh-task-notify-bslab.git"
   },
-  "homepage": "https://bslab.cn",
+  "homepage": "https://github.com/bslab-cn/dsh-task-notify-bslab",
   "bugs": {
     "url": "https://github.com/bslab-cn/dsh-task-notify-bslab/issues"
   },
@@ -31,7 +31,25 @@
     "hud",
     "meeting-guard",
     "zero-interruption",
-    "productivity"
+    "productivity",
+    "任务提醒",
+    "完成提醒",
+    "审批提醒",
+    "阻塞提醒",
+    "后台任务",
+    "零打断",
+    "不抢焦点",
+    "磨砂卡片",
+    "稍后提醒",
+    "明日再办",
+    "多屏专注",
+    "双屏协同",
+    "会议免打扰",
+    "投屏防打扰",
+    "防社死",
+    "窗口闪动",
+    "桌面通知",
+    "效率工具"
   ],
   "type": "module",
   "license": "MIT",
@@ -51,7 +69,7 @@
     "index.js",
     "client.js",
     "cordis.patch.yml",
-    "assets/icon.svg",
+    "assets/",
     "lib/",
     "native/macos-window-bridge.swift",
     "native/macos-preview-hud.swift",
@@ -64,6 +82,7 @@
     "dsh": ">=0.2.2-rc.5"
   },
   "dsh": {
+    "icon": "./assets/icon.svg",
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
