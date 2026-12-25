@@ -2,6 +2,8 @@
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn) | [MIT License](./LICENSE)
 >
+> **v0.1.5 Highlights**: Dynamically tracks host `document.title` changes during fallback title blinking so session switches are never overwritten by stale base titles; caches external policy files by `mtime + size` and upgrades state persistence to coalesced async atomic writes.
+>
 > **Non-intrusive background task completion, approval alerts & multi-monitor focus control for DeepSeek Harness (DSH) — BSLab Suite.**
 >
 > Running multiple AI threads in parallel fails in two annoying ways: either a finished task or approval prompt sits unnoticed for 30 minutes, or an aggressive popup steals focus and ruins the sentence you are typing.
