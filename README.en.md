@@ -1,4 +1,4 @@
-# BSLab · Non-Intrusive Task Alerts & Focus Notify (`dsh-task-notify-bslab` v0.1.4)
+# BSLab · Non-Intrusive Task Alerts & Focus Notify (`dsh-task-notify-bslab` v0.1.5)
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn) | [MIT License](./LICENSE)
 >
@@ -112,6 +112,10 @@ npm test
 ```
 
 ## Changelog
+
+### v0.1.5
+- Fixed session switches during fallback title blinking being overwritten by stale base titles, dynamically tracking host `document.title` updates.
+- Cached external policy and signal files by `mtime + size` and upgraded state persistence to coalesced async atomic writes.
 
 ### v0.1.4
 - Refreshed bilingual documentation, marketplace description, search keywords, and dual icon metadata.

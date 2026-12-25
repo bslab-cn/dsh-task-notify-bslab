@@ -1,6 +1,6 @@
 {
   "name": "dsh-task-notify-bslab",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "DSH 零打断后台任务完成、审批阻塞提醒与多屏专注插件（BSLab）：左侧磨砂呼吸卡片、15 秒长任务自动提醒、原地窗口脉冲、macOS 双屏原生非抢焦点 HUD、会议与投屏防社死护盾、稍后提醒与明日 09:30 跨重启续办，兼容 DSH 0.3.0。 | Non-intrusive task completion, approval alerts & multi-monitor focus notify for DeepSeek Harness: frosted sidebar cards, 15s auto-watch, macOS HUD & meeting/screen-share shields.",
   "author": "BSLab <https://bslab.cn>",
   "icon": "./assets/icon.svg",
