@@ -296,6 +296,20 @@ window.__ModuleLoader__.load({
       return false;
     }
 
+    function stripFallbackTitlePrefix(title) {
+      const safe = typeof title === "string" ? title : String(title || "");
+      let result = safe;
+      // 幂等剥除本插件可能添加的前缀（包含多重叠加的情况）
+      while (true) {
+        const next = result
+          .replace(/^📌\s*待处理\s*·\s*/, "")
+          .replace(/^🔔【[^】]*】\s*/, "");
+        if (next === result) break;
+        result = next;
+      }
+      return result;
+    }
+
     function formatFallbackTitle(baseTitle, activeSession, tick = 0) {
       const safeBase = typeof baseTitle === "string" ? baseTitle : String(baseTitle || "");
       if (!activeSession || typeof activeSession !== "object") return safeBase;
@@ -305,7 +319,7 @@ window.__ModuleLoader__.load({
         const title = activeSession.title || activeSession.sessionId || "关注线程";
         return `🔔【${label}】${title}`;
       }
-      return `📌 待处理 · ${safeBase}`;
+      return `📌 待处理 · ${stripFallbackTitlePrefix(safeBase)}`;
     }
 
     function setAudioParam(param, value, atTime, rampTo, rampEndTime, endValue, stopTime) {
@@ -1370,6 +1384,7 @@ window.__ModuleLoader__.load({
       let toastTimer = null;
       let titleBlinkTimer = null;
       let savedBaseTitle = null;
+      let lastWrittenBlinkTitle = null;
       let titleBlinkTick = 0;
       let titleBlinkSession = null;
       let disposed = false;
@@ -1503,6 +1518,19 @@ window.__ModuleLoader__.load({
         }, 4200);
       }
 
+      function syncObservedBaseTitle() {
+        if (!docObj || typeof docObj.title !== "string") return;
+        if (lastWrittenBlinkTitle !== null && docObj.title !== lastWrittenBlinkTitle) {
+          savedBaseTitle = stripFallbackTitlePrefix(docObj.title);
+        }
+      }
+
+      function writeBlinkTitle(nextTitle) {
+        if (!docObj) return;
+        docObj.title = nextTitle;
+        lastWrittenBlinkTitle = typeof docObj.title === "string" ? docObj.title : nextTitle;
+      }
+
       function stopTitleBlink() {
         if (titleBlinkTimer !== null) {
           clearInterval(titleBlinkTimer);
@@ -1510,12 +1538,14 @@ window.__ModuleLoader__.load({
         }
         if (savedBaseTitle !== null && docObj) {
           try {
+            syncObservedBaseTitle();
             docObj.title = savedBaseTitle;
           } catch {
             // 忽略还原标题异常
           }
         }
         savedBaseTitle = null;
+        lastWrittenBlinkTitle = null;
         titleBlinkTick = 0;
         titleBlinkSession = null;
       }
@@ -1539,19 +1569,21 @@ window.__ModuleLoader__.load({
 
         titleBlinkSession = activeSession;
         if (titleBlinkTimer === null) {
-          savedBaseTitle = docObj.title;
+          savedBaseTitle = stripFallbackTitlePrefix(docObj.title);
           titleBlinkTick = 0;
-          docObj.title = formatFallbackTitle(savedBaseTitle, titleBlinkSession, titleBlinkTick);
+          writeBlinkTitle(formatFallbackTitle(savedBaseTitle, titleBlinkSession, titleBlinkTick));
           titleBlinkTimer = setInterval(() => {
             if (disposed || savedBaseTitle === null || !docObj) return;
+            syncObservedBaseTitle();
             titleBlinkTick += 1;
-            docObj.title = formatFallbackTitle(savedBaseTitle, titleBlinkSession, titleBlinkTick);
+            writeBlinkTitle(formatFallbackTitle(savedBaseTitle, titleBlinkSession, titleBlinkTick));
           }, titleBlinkIntervalMs);
           if (typeof titleBlinkTimer.unref === "function") {
             titleBlinkTimer.unref();
           }
         } else if (savedBaseTitle !== null) {
-          docObj.title = formatFallbackTitle(savedBaseTitle, titleBlinkSession, titleBlinkTick);
+          syncObservedBaseTitle();
+          writeBlinkTitle(formatFallbackTitle(savedBaseTitle, titleBlinkSession, titleBlinkTick));
         }
       }
 
@@ -3814,6 +3846,7 @@ window.__ModuleLoader__.load({
     exports.formatCircuitNotice = formatCircuitNotice;
     exports.shouldWarnAccessibilityRevoked = shouldWarnAccessibilityRevoked;
     exports.shouldUseFallbackAlerts = shouldUseFallbackAlerts;
+    exports.stripFallbackTitlePrefix = stripFallbackTitlePrefix;
     exports.formatFallbackTitle = formatFallbackTitle;
     exports.playGentleSoundCue = playGentleSoundCue;
     exports.dispatchBrowserNotification = dispatchBrowserNotification;
