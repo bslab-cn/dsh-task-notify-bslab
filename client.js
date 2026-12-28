@@ -729,7 +729,7 @@ window.__ModuleLoader__.load({
         }
         .dsh-fs-sidebar-dock {
           position: fixed;
-          top: 58px;
+          top: 64px;
           left: 12px;
           width: 224px;
           z-index: 9999;
@@ -2243,6 +2243,7 @@ window.__ModuleLoader__.load({
           void store.postAction({
             action: "dismiss",
             sessionId: item.sessionId,
+            keepWindow: true,
           });
         };
         const isInPlaceFlashActive = Boolean(
@@ -2311,9 +2312,18 @@ window.__ModuleLoader__.load({
                       "data-reason": item.triggerReason || "turn-end",
                       role: "button",
                       tabIndex: 0,
-                      onClick: () => {
+                      onClick: (ev) => {
+                        ev.stopPropagation();
                         openSession(item.sessionId);
                         dismissSidebarCard(item);
+                      },
+                      onKeyDown: (ev) => {
+                        if (ev.key === "Enter" || ev.key === " ") {
+                          ev.preventDefault();
+                          ev.stopPropagation();
+                          openSession(item.sessionId);
+                          dismissSidebarCard(item);
+                        }
                       },
                     },
                     h(

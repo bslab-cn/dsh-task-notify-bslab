@@ -157,4 +157,145 @@ test("sidebar_pin_bounce 模式：绝不发 summon_window 挪窗，零打断仅�
   assert.equal(effects[0].type, "focus_session");
   assert.equal(effects[0].reason, "sidebar_pin_bounce");
   assert.equal(sm.getSnapshot(2100).activeSession?.summonOrigin, "sidebar_pin_bounce");
+
+  // 点击顶部唯一卡片或点 X 消隐时，绝不触发 return_window（防止单屏 app.hide() 或双屏误切其他软件）
+  const dismissed = sm.dismissToSidecar("s-bg-done", {}, 2500);
+  assert.equal(dismissed.ok, true);
+  assert.equal(
+    dismissed.effects.some((e) => e.type === "return_window"),
+    false,
+    "sidebar_pin_bounce 消隐顶部活跃卡片时绝不发出 return_window",
+  );
+  assert.equal(sm.getSnapshot(2500).activeSummonedSessionId, null);
+  assert.equal(sm.getSessionPhase("s-bg-done"), "watching");
+});
+
+test("sidebar_pin_bounce 多卡与 Host 路由集成：依次点消顶部与底部卡片及已解绑竞态均绝不触发 returnWindow", async () => {
+  let now = 20_000;
+  let returnCalls = 0;
+  const fakeBridge = {
+    async status() {
+      return { ok: true, mode: "single", accessibilityTrusted: true };
+    },
+    async probeTick() {
+      return {
+        ok: true,
+        idleMs: 0,
+        accessibilityTrusted: true,
+        scene: { screenLocked: false, frontmostIsFullscreen: false, runningMeetingApps: [] },
+        window: { mode: "single", dshOnPrimary: true, dshIsFrontmost: true, accessibilityTrusted: true },
+      };
+    },
+    async summon() {
+      return { ok: true, mode: "single", accessibilityTrusted: true };
+    },
+    async returnWindow() {
+      returnCalls += 1;
+      return { ok: true, mode: "single", accessibilityTrusted: true };
+    },
+    getHealth() {
+      return { circuitState: "closed" };
+    },
+  };
+
+  const ctrl = createFocusSummonController(
+    {},
+    {
+      stateFile: null,
+      now: () => now,
+      bridge: fakeBridge,
+      previewHud: { show() {}, hide() {}, dispose() {}, isAvailable: () => false },
+      config: {
+        summonPresentation: "sidebar_pin_bounce",
+      },
+    },
+  );
+  ctrl.start();
+
+  const makeRes = () => {
+    let body = "";
+    return {
+      statusCode: 200,
+      headers: {},
+      headersSent: false,
+      writeHead(code, hdrs = {}) {
+        this.statusCode = code;
+        this.headers = hdrs;
+        this.headersSent = true;
+      },
+      end(chunk = "") {
+        body += String(chunk);
+      },
+      json() {
+        return JSON.parse(body || "{}");
+      },
+    };
+  };
+
+  try {
+    ctrl.stateMachine.pinSession("s-top", { title: "最上面线程" }, now);
+    ctrl.stateMachine.pinSession("s-second", { title: "下面线程" }, now + 10);
+    ctrl.stateMachine.handleSessionEvent("s-top", { type: "turn/end", data: { reason: { kind: "completed" } } }, {}, now + 100);
+    await ctrl.runSchedulerTick();
+    ctrl.stateMachine.handleSessionEvent("s-second", { type: "turn/end", data: { reason: { kind: "completed" } } }, {}, now + 200);
+    await ctrl.runSchedulerTick();
+
+    // 先点掉下面一张，再点最上面一张（唯一剩余活跃卡片）
+    const r1 = makeRes();
+    await ctrl.handleActionRequest(
+      { method: "POST", body: { action: "dismiss", sessionId: "s-second", keepWindow: true } },
+      r1,
+    );
+    assert.equal(r1.statusCode, 200);
+    assert.equal(returnCalls, 0);
+
+    const r2 = makeRes();
+    await ctrl.handleActionRequest(
+      { method: "POST", body: { action: "dismiss", sessionId: "s-top", keepWindow: true } },
+      r2,
+    );
+    assert.equal(r2.statusCode, 200);
+    assert.equal(returnCalls, 0, "点击顶部最后一张卡片后绝不调用 returnWindow 隐藏 DSH");
+    assert.equal(ctrl.stateMachine.getSnapshot(now).activeSummonedSessionId, null);
+
+    // 竞态兜底：即使会话已不存在于 pinnedSessions，带 keepWindow 或处于 sidebar_pin_bounce 模式也绝不误调用 returnWindow
+    const r3 = makeRes();
+    await ctrl.handleActionRequest(
+      { method: "POST", body: { action: "dismiss", sessionId: "s-already-removed", keepWindow: true } },
+      r3,
+    );
+    assert.equal(r3.statusCode, 200);
+    assert.equal(r3.json().noop, true);
+    assert.equal(returnCalls, 0);
+
+    // 即便旧客户端未传 keepWindow，只要模式是 sidebar_pin_bounce，dismiss 仍绝不隐藏窗口
+    const r4 = makeRes();
+    await ctrl.handleActionRequest(
+      { method: "POST", body: { action: "dismiss", sessionId: "s-already-removed" } },
+      r4,
+    );
+    assert.equal(r4.statusCode, 200);
+    assert.equal(returnCalls, 0);
+  } finally {
+    ctrl.cleanup();
+  }
+});
+
+test("in_place_flash 模式：dismiss 消隐同样绝不发 return_window", () => {
+  const sm = createFocusSummonStateMachine({
+    summonPresentation: "in_place_flash",
+    idleGuardMs: 2000,
+  });
+  sm.pinSession("s-flash", { title: "闪动线程" }, 1000);
+  sm.handleSessionEvent("s-flash", { type: "turn/end", data: { reason: { kind: "completed" } } }, {}, 2000);
+  sm.evaluateTick({
+    idleMs: 0,
+    hudAvailable: false,
+    sceneDecision: { allowed: true },
+    windowState: { dshOnPrimary: false, dshIsFrontmost: false },
+    now: 2100,
+  });
+  const dismissed = sm.dismissToSidecar("s-flash", {}, 2500);
+  assert.equal(dismissed.ok, true);
+  assert.equal(dismissed.effects.some((e) => e.type === "return_window"), false);
 });

@@ -51,6 +51,7 @@ import {
   resolveSchedulerPlan,
   resolveSessionMeta,
   safeCtxGet,
+  shouldKeepWindowOnDismiss,
 } from "./lib/host-helpers.js";
 import { registerFocusSlashCommand } from "./lib/slash-command.js";
 import { createPolicyIntegrator } from "./lib/external-policy.js";
@@ -1047,13 +1048,18 @@ export function createFocusSummonController(ctx, options = {}) {
         broadcastState({ immediate: true });
       }
     } else if (action === "dismiss" || action === "return") {
+      const keepWindow = shouldKeepWindowOnDismiss(action, body, snap.config);
       if (targetSid && snap.pinnedSessions.some((s) => s.sessionId === targetSid)) {
-        result = sm.dismissToSidecar(targetSid, { snooze: Boolean(body.snooze) }, actNow);
+        result = sm.dismissToSidecar(targetSid, { snooze: Boolean(body.snooze), returnWindow: !keepWindow }, actNow);
         if (Boolean(body.snooze) && result?.ok) {
           metrics.recordSnooze({ sessionId: targetSid, title: beforeEntry?.title || targetSid }, actNow);
           policySync.emitProcrastinationSignal(targetSid, result.snoozeCount, actNow);
         }
       } else {
+        if (keepWindow) {
+          replyJson(res, 200, { ok: true, action, noop: true, pendingReturn: windowOps.getPendingReturn(), state: sm.getSnapshot(nowFn()), bridge: cachedBridgeStatus });
+          return;
+        }
         const bridgeRes = await executeReturnWindow({ manual: true });
         bumpStateVersion();
         broadcastState({ immediate: true });
@@ -1078,16 +1084,7 @@ export function createFocusSummonController(ctx, options = {}) {
     const bridgeStatus = await refreshBridgeStatus(false);
     broadcastState({ immediate: true });
 
-    replyJson(res, 200, {
-      ok: true,
-      action,
-      result,
-      effectResults,
-      pendingReturn: windowOps.getPendingReturn(),
-      state: sm.getSnapshot(nowFn()),
-      bridge: bridgeStatus,
-      metrics: metrics.getSummary(nowFn()),
-    });
+    replyJson(res, 200, { ok: true, action, result, effectResults, pendingReturn: windowOps.getPendingReturn(), state: sm.getSnapshot(nowFn()), bridge: bridgeStatus, metrics: metrics.getSummary(nowFn()) });
   }
 
   async function handleConfigRequest(req, res) {
