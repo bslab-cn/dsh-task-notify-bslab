@@ -688,7 +688,6 @@ export function createFocusSummonController(ctx, options = {}) {
     });
     if (desiredMode === schedulerMode) return;
     hudSync.dispose();
-    longTurnTracker.clear();
     preFocusSessionId = null;
     if (schedulerTimer !== null) {
       clearInterval(schedulerTimer);

@@ -96,6 +96,100 @@ window.__ModuleLoader__.load({
       return truncateDisplaySummary(summary || detail, 140);
     }
 
+    /**
+     * 提醒里显示的会话名。会话列表里的当前标题最准；关注记录里存的标题可能只是会话编号。
+     */
+    function resolveDisplayTitle(item, sessionList) {
+      const sid = typeof item?.sessionId === "string" ? item.sessionId : "";
+      const row = sid ? sessionList?.byId?.[sid] : null;
+      const named = (value) => {
+        const text = typeof value === "string" ? value.trim() : "";
+        return text === sid ? "" : text;
+      };
+      return named(row?.title) || named(item?.title) || named(row?.displayTitle) || "未命名会话";
+    }
+
+    function readSessionList(targetCtx) {
+      try {
+        return safeCtxGet(targetCtx, "sessions")?.list?.getSnapshot?.() ?? null;
+      } catch {
+        return null;
+      }
+    }
+
+    /** 卡片里只有一行位置，去掉摘要里的 Markdown 记号。 */
+    function toPlainLine(text) {
+      return String(text ?? "")
+        .replace(/!?\[([^\]]*)\]\((?:<[^>]*>|[^)]*)\)/g, "$1")
+        .replace(/\*\*|__|~~|`/g, "")
+        .replace(/^\s*(?:#{1,6}|>)\s+/gm, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    }
+
+    const DOCK_SPACE_VAR = "--dsh-fs-dock-space";
+    const DOCK_INSET_PX = 3;
+    const DOCK_GAP_PX = 8;
+
+    /**
+     * 把提醒卡片摆进侧栏「新会话」与导航图标之间，并让下面的导航和列表让出同样高的位置，
+     * 不盖住任何按钮。侧栏收起或隐藏时，改放在窄栏右边、标题栏下面。返回清理函数。
+     */
+    function attachSidebarDock(dock, doc, win) {
+      const root = doc.documentElement;
+      let watched = null;
+      let resizeObserver = null;
+      const place = () => {
+        // 列表区在侧栏展开和收起时都在，用它跟踪宽度变化；滚动区的标记只在展开时才有。
+        const area = doc.querySelector('[data-slot="sidebar.workspaces"]')?.parentElement ?? null;
+        const region = area?.closest("[data-sidebar-scrollport]")?.parentElement ?? null;
+        if (area !== watched) {
+          if (watched) resizeObserver?.unobserve(watched);
+          if (area) resizeObserver?.observe(area);
+          watched = area;
+        }
+        const box = region?.getBoundingClientRect();
+        const inSidebar = Boolean(
+          box && box.width >= 120 && box.left >= 0 && win.getComputedStyle(region).visibility !== "hidden",
+        );
+        if (inSidebar) {
+          dock.style.left = `${Math.round(box.left) + DOCK_INSET_PX}px`;
+          dock.style.top = `${Math.round(box.top)}px`;
+          dock.style.width = `${Math.round(box.width) - DOCK_INSET_PX * 2}px`;
+          root.style.setProperty(DOCK_SPACE_VAR, `${dock.offsetHeight + DOCK_GAP_PX}px`);
+        } else {
+          const rail = area?.getBoundingClientRect();
+          const hasRail = Boolean(rail && rail.width > 0 && rail.left >= 0);
+          dock.style.left = hasRail ? `${Math.round(rail.right) + 26}px` : "";
+          dock.style.top = "";
+          dock.style.width = "";
+          root.style.removeProperty(DOCK_SPACE_VAR);
+        }
+        dock.style.visibility = "visible";
+      };
+      if (typeof win.ResizeObserver === "function") {
+        resizeObserver = new win.ResizeObserver(place);
+        resizeObserver.observe(dock);
+      }
+      let mutationObserver = null;
+      if (typeof win.MutationObserver === "function") {
+        mutationObserver = new win.MutationObserver(place);
+        mutationObserver.observe(doc.body, {
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["data-sidebar-scrollport", "data-sidebar-collapsed", "data-sidebar-drawer"],
+        });
+      }
+      win.addEventListener("resize", place);
+      place();
+      return () => {
+        win.removeEventListener("resize", place);
+        resizeObserver?.disconnect();
+        mutationObserver?.disconnect();
+        root.style.removeProperty(DOCK_SPACE_VAR);
+      };
+    }
+
     function resolveCurrentWorkspaceSessionId(uiWorkspace) {
       if (!uiWorkspace || typeof uiWorkspace !== "object") return null;
       try {
@@ -727,11 +821,21 @@ window.__ModuleLoader__.load({
             opacity: 0;
           }
         }
+        :has(> [data-sidebar-scrollport]) {
+          padding-top: var(${DOCK_SPACE_VAR}, 0px);
+          transition: padding-top 0.18s ease;
+        }
+        @media (prefers-reduced-motion: reduce) {
+          :has(> [data-sidebar-scrollport]) {
+            transition: none;
+          }
+        }
         .dsh-fs-sidebar-dock {
           position: fixed;
-          top: 64px;
+          top: 108px;
           left: 12px;
           width: 224px;
+          visibility: hidden;
           z-index: 9999;
           pointer-events: none;
           -webkit-app-region: no-drag;
@@ -1408,6 +1512,11 @@ window.__ModuleLoader__.load({
           ? Number(options.titleBlinkIntervalMs)
           : 1000;
 
+      const withDisplayTitle = (session) => ({
+        ...session,
+        title: resolveDisplayTitle(session, readSessionList(ctx)),
+      });
+
       const ctxFetch = safeCtxGet(ctx, "fetch");
       const fetchImpl =
         typeof options?.fetch === "function"
@@ -1567,7 +1676,7 @@ window.__ModuleLoader__.load({
           return;
         }
 
-        titleBlinkSession = activeSession;
+        titleBlinkSession = withDisplayTitle(activeSession);
         if (titleBlinkTimer === null) {
           savedBaseTitle = stripFallbackTitlePrefix(docObj.title);
           titleBlinkTick = 0;
@@ -1678,7 +1787,7 @@ window.__ModuleLoader__.load({
           ) {
             dispatchBrowserNotification({
               NotificationCtor: resolveNotificationCtor(),
-              session: nextActiveSession,
+              session: withDisplayTitle(nextActiveSession),
               onClick: (sid) => {
                 if (disposed) return;
                 try {
@@ -2171,7 +2280,7 @@ window.__ModuleLoader__.load({
         );
       }
 
-      function FocusSummonOverlay() {
+      function FocusSummonOverlay({ useSessions } = {}) {
         const snap = useStoreSnapshot(store);
         const active = snap.snapshot?.activeSession || null;
         const queue = snap.snapshot?.summonQueue || [];
@@ -2188,41 +2297,14 @@ window.__ModuleLoader__.load({
         const [collapsedBannerKey, setCollapsedBannerKey] = ReactMod.useState(null);
         const [ackedFlashKey, setAckedFlashKey] = ReactMod.useState(null);
         const [dismissedCardKeys, setDismissedCardKeys] = ReactMod.useState(() => ({}));
-        const [sidebarDockStyle, setSidebarDockStyle] = ReactMod.useState(() => ({
-          left: 12,
-          width: 224,
-        }));
+        const [dockEl, setDockEl] = ReactMod.useState(null);
+        const liveSessions = typeof useSessions === "function" ? useSessions((list) => list) : null;
+        const titleOf = (item) => resolveDisplayTitle(item, liveSessions || readSessionList(ctx));
 
         ReactMod.useEffect(() => {
-          if (typeof window === "undefined" || typeof document === "undefined") return;
-          const measureSidebar = () => {
-            try {
-              const candidates = document.querySelectorAll('aside, [data-sidebar="left"], nav');
-              let best = null;
-              for (const el of candidates) {
-                const rect = el.getBoundingClientRect();
-                if (rect.left <= 24 && rect.height >= 240 && rect.width >= 40 && rect.width <= 420) {
-                  if (!best || rect.height > best.height) best = rect;
-                }
-              }
-              if (best) {
-                if (best.width < 120) {
-                  setSidebarDockStyle({ left: 12, width: 188 });
-                } else {
-                  setSidebarDockStyle({
-                    left: Math.max(8, Math.round(best.left + 10)),
-                    width: Math.max(180, Math.min(280, Math.round(best.width - 20))),
-                  });
-                }
-              }
-            } catch {
-              // 忽略测量异常，使用默认宽度
-            }
-          };
-          measureSidebar();
-          window.addEventListener("resize", measureSidebar);
-          return () => window.removeEventListener("resize", measureSidebar);
-        }, []);
+          if (!dockEl || typeof window === "undefined" || typeof document === "undefined") return undefined;
+          return attachSidebarDock(dockEl, document, window);
+        }, [dockEl]);
         const activeBannerKey = active
           ? `${active.sessionId}:${active.summonToken || ""}`
           : null;
@@ -2296,14 +2378,12 @@ window.__ModuleLoader__.load({
                 "div",
                 {
                   className: "dsh-fs-sidebar-dock",
-                  style: {
-                    left: `${sidebarDockStyle.left}px`,
-                    width: `${sidebarDockStyle.width}px`,
-                  },
+                  ref: setDockEl,
                   "aria-live": "polite",
                 },
                 sidebarReadySessions.slice(0, 4).map((item) => {
-                  const summary = selectDisplaySummary(item) || "点击查看详情";
+                  const summary = toPlainLine(selectDisplaySummary(item)) || "点击查看详情";
+                  const cardTitle = titleOf(item);
                   return h(
                     "div",
                     {
@@ -2350,7 +2430,7 @@ window.__ModuleLoader__.load({
                         "✕",
                       ),
                     ),
-                    h("div", { className: "dsh-fs-sidebar-card-title" }, item.title || item.sessionId),
+                    h("div", { className: "dsh-fs-sidebar-card-title", title: cardTitle }, cardTitle),
                     h("div", { className: "dsh-fs-sidebar-card-detail" }, summary),
                   );
                 }),
@@ -2383,7 +2463,7 @@ window.__ModuleLoader__.load({
                     },
                     formatTriggerLabel(active.triggerReason),
                   ),
-                  h("span", { className: "dsh-fs-title" }, active.title || active.sessionId),
+                  h("span", { className: "dsh-fs-title" }, titleOf(active)),
                   h(
                     "div",
                     { className: "dsh-fs-actions" },
@@ -2452,7 +2532,7 @@ window.__ModuleLoader__.load({
                         },
                         formatTriggerLabel(active.triggerReason),
                       ),
-                      h("span", { className: "dsh-fs-title" }, active.title || active.sessionId),
+                      h("span", { className: "dsh-fs-title" }, titleOf(active)),
                       active.procrastinationWarning
                         ? h(
                             "span",
@@ -2624,7 +2704,7 @@ window.__ModuleLoader__.load({
                 h(
                   "span",
                   null,
-                  `⏳ 「${previews[0].title || previews[0].sessionId}」已就绪，停手后自动弹至主屏`,
+                  `⏳ 「${titleOf(previews[0])}」已就绪，停手后自动弹至主屏`,
                 ),
                 h(
                   "button",
@@ -2769,7 +2849,7 @@ window.__ModuleLoader__.load({
                                 h(
                                   "span",
                                   { className: "dsh-fs-title" },
-                                  item.title || item.sessionId,
+                                  titleOf(item),
                                 ),
                                 item.procrastinationWarning
                                   ? h(
@@ -3833,6 +3913,9 @@ window.__ModuleLoader__.load({
     exports.formatPhaseBadge = formatPhaseBadge;
     exports.formatTriggerLabel = formatTriggerLabel;
     exports.selectDisplaySummary = selectDisplaySummary;
+    exports.resolveDisplayTitle = resolveDisplayTitle;
+    exports.toPlainLine = toPlainLine;
+    exports.attachSidebarDock = attachSidebarDock;
     exports.resolveCurrentWorkspaceSessionId = resolveCurrentWorkspaceSessionId;
     exports.shouldShowSwitchSessionButton = shouldShowSwitchSessionButton;
     exports.formatCountdownText = formatCountdownText;
