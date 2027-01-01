@@ -1,5 +1,10 @@
 # BSLab · Non-Intrusive Task Alerts & Focus Notify (`dsh-task-notify-bslab` v0.1.5)
 
+[![npm version](https://img.shields.io/npm/v/dsh-task-notify-bslab?style=flat-square&color=e5b869&label=npm)](https://www.npmjs.com/package/dsh-task-notify-bslab)
+[![npm downloads](https://img.shields.io/npm/dm/dsh-task-notify-bslab?style=flat-square&color=34d399&label=downloads)](https://www.npmjs.com/package/dsh-task-notify-bslab)
+[![GitHub stars](https://img.shields.io/github/stars/bslab-cn/dsh-task-notify-bslab?style=flat-square&color=60a5fa)](https://github.com/bslab-cn/dsh-task-notify-bslab)
+[![License: MIT](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)](./LICENSE)
+
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn) | [MIT License](./LICENSE)
 >
 > **v0.1.5 Highlights**: Dynamically tracks host `document.title` changes during fallback title blinking so session switches are never overwritten by stale base titles; caches external policy files by `mtime + size` and upgrades state persistence to coalesced async atomic writes.
@@ -9,6 +14,15 @@
 > Running multiple AI threads in parallel fails in two annoying ways: either a finished task or approval prompt sits unnoticed for 30 minutes, or an aggressive popup steals focus and ruins the sentence you are typing.
 >
 > `dsh-task-notify-bslab` solves both with **theme-aware frosted cards at the top of your left sidebar** — never switching your active chat, never stealing keyboard focus, automatically watching any long task (`>= 15s`) or approval prompt, staying silent during meetings/screen sharing, and persisting "Snooze until tomorrow 09:30" across restarts.
+
+---
+
+## Visual Showcase
+
+| Frosted Sidebar Alert Cards (Zero Switch · Zero Focus Theft) | Typing-Safe Dual-Screen HUD · Meeting Shield · Tomorrow 09:30 |
+| :---: | :---: |
+| <img src="https://raw.githubusercontent.com/bslab-cn/dsh-task-notify-bslab/main/docs/assets/sidebar-cards.png" alt="Frosted breathing alert cards at the top of the left sidebar with zero focus theft" width="440" /> | <img src="https://raw.githubusercontent.com/bslab-cn/dsh-task-notify-bslab/main/docs/assets/hud-shield.png" alt="Typing-safe dual-screen HUD and zero-permission active meeting shield" width="440" /> |
+| Breathing cards pinned to the left sidebar · click to jump · `✕` 0ms dismiss | Non-activating bottom HUD · meeting/screen-share shield · persistent 09:30 snooze |
 
 ---
 

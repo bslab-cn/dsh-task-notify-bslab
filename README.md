@@ -1,5 +1,10 @@
 # BSLab · 后台任务提醒与多屏专注（`dsh-task-notify-bslab` v0.1.5）
 
+[![npm version](https://img.shields.io/npm/v/dsh-task-notify-bslab?style=flat-square&color=e5b869&label=npm)](https://www.npmjs.com/package/dsh-task-notify-bslab)
+[![npm downloads](https://img.shields.io/npm/dm/dsh-task-notify-bslab?style=flat-square&color=34d399&label=downloads)](https://www.npmjs.com/package/dsh-task-notify-bslab)
+[![GitHub stars](https://img.shields.io/github/stars/bslab-cn/dsh-task-notify-bslab?style=flat-square&color=60a5fa)](https://github.com/bslab-cn/dsh-task-notify-bslab)
+[![License: MIT](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)](./LICENSE)
+
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn) | [MIT License](./LICENSE)
 >
 > **v0.1.5 更新亮点**：修复标题闪烁期间切换会话导致新页面标题被旧基础标题覆盖的问题（实时追踪宿主标题更新并幂等剥离闪烁前缀）；外部策略引入 `mtime + size` 签名缓存，状态落盘升级为异步串行合并原子写。
@@ -9,6 +14,15 @@
 > 同时开好几个 AI 线程干活，最烦的从来不是 AI 慢——而是**跑完了你没看见、卡在「等待权限审批」你白等半小时；可一旦粗暴弹窗或强切会话，又瞬间打断你手头正在写的代码和思路。**
 >
 > `dsh-task-notify-bslab` 用一张**自动浮在左侧工作区顶部的清透磨砂卡片**彻底解决这对矛盾：**绝不切走当前会话、绝不抢键盘焦点**，后台跑满 15 秒的长活或任何审批/提问阻塞自动提醒你；开会投屏自动防社死避让，还支持「稍后提醒 / 明日 09:30 再办」跨重启不丢失。
+
+---
+
+## 效果演示
+
+| 清透磨砂呼吸提醒卡片（零切走 · 零抢焦点） | 双屏防打字轻 HUD · 活跃会议投屏避让 · 明日 09:30 再办 |
+| :---: | :---: |
+| <img src="https://raw.githubusercontent.com/bslab-cn/dsh-task-notify-bslab/main/docs/assets/sidebar-cards.png" alt="左侧工作区顶部清透磨砂呼吸提醒卡片，零切走零抢焦点" width="440" /> | <img src="https://raw.githubusercontent.com/bslab-cn/dsh-task-notify-bslab/main/docs/assets/hud-shield.png" alt="双屏防打字轻 HUD 与零权限活跃会议投屏避让" width="440" /> |
+| 左侧工作区顶部柔和呼吸卡片 · 点卡片才切换 · `✕` 0ms 消隐 | 主屏底缘非抢焦点轻 HUD · 零权限识别会议/投屏避让 · 跨重启明日 09:30 再办 |
 
 ---
 
